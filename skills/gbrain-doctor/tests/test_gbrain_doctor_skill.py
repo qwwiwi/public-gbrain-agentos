@@ -47,6 +47,8 @@ import gbrain_doctor  # noqa: E402
 from gbrain_doctor import (  # noqa: E402
     DoctorContext,
     McpServer,
+    _infer_service,
+    _infer_service_from_key,
     _parse_groups,
     load_mcp_config,
     main,
@@ -441,6 +443,37 @@ class TestConfigLoader:
             load_mcp_config(str(_FIXTURES / "mcp-malformed.json"), None)
         assert ei.value.code == 2
 
+    def test_loads_port_based_mcp_json(self):
+        # Port-based topology: every server shares the ``/mcp`` path and the
+        # service is encoded only in the config key. The unknown ``some-other``
+        # server must still be skipped.
+        servers, _ = load_mcp_config(
+            str(_FIXTURES / "mcp-port-based.json"), None
+        )
+        services = sorted(s.service for s in servers)
+        assert services == ["memory", "recall", "swarm"]
+
+
+class TestServiceInference:
+    def test_infer_service_from_path(self):
+        assert _infer_service("https://h/memory/mcp") == "memory"
+        assert _infer_service("https://h/swarm/mcp") == "swarm"
+        assert _infer_service("https://h/task/mcp") == "tasks"
+
+    def test_infer_service_path_none_for_bare_mcp(self):
+        # Port-based URL has no service segment in the path.
+        assert _infer_service("http://127.0.0.1:8767/mcp") is None
+
+    def test_infer_service_from_key(self):
+        assert _infer_service_from_key("gbrain-memory") == "memory"
+        assert _infer_service_from_key("gbrain-recall") == "recall"
+        assert _infer_service_from_key("gbrain-swarm") == "swarm"
+        assert _infer_service_from_key("gbrain-task") == "tasks"
+
+    def test_infer_service_from_key_ignores_unknown(self):
+        assert _infer_service_from_key("some-other-mcp") is None
+        assert _infer_service_from_key("openai") is None
+
 
 class TestGroupParser:
     def test_none_when_absent(self):
@@ -490,7 +523,7 @@ class TestCliExitCodes:
                 "checks_local": [CheckResult("G7.ok", "skip", "no listener")],
             },
         )
-        code = main(["--agent", "silvana", "--mcp-json", str(_FIXTURES / "mcp-valid.json"), "--no-color"])
+        code = main(["--agent", "nova", "--mcp-json", str(_FIXTURES / "mcp-valid.json"), "--no-color"])
         assert code == 0
         out = capsys.readouterr().out
         assert "Verdict: PASS" in out
@@ -994,3 +1027,48 @@ class TestProbeScopeCli:
         )
         assert code == 0
         assert captured["probe_scope"] is None
+
+
+class TestDeliveryWindow:
+    """G7 windowing: only deliveries updated within the window count toward
+    the failure ratio; stale rows (already-fixed causes) are excluded."""
+
+    def _cl(self):
+        try:
+            import checks_local
+        except Exception:  # pragma: no cover — module may land later
+            pytest.skip("checks_local not present")
+        return checks_local
+
+    def _iso(self, hours_ago):
+        from datetime import datetime, timedelta, timezone
+
+        return (
+            datetime.now(timezone.utc) - timedelta(hours=hours_ago)
+        ).isoformat()
+
+    def test_recent_within_window(self):
+        cl = self._cl()
+        assert cl._delivery_within_window({"updated_at": self._iso(1)}, 6) is True
+
+    def test_old_outside_window(self):
+        cl = self._cl()
+        assert cl._delivery_within_window({"updated_at": self._iso(10)}, 6) is False
+
+    def test_z_suffix_parsed(self):
+        cl = self._cl()
+        ts = self._iso(1).replace("+00:00", "Z")
+        assert cl._delivery_within_window({"updated_at": ts}, 6) is True
+
+    def test_missing_timestamp_not_hidden(self):
+        cl = self._cl()
+        # No timestamp -> never silently excluded.
+        assert cl._delivery_within_window({}, 6) is True
+
+    def test_unparseable_timestamp_not_hidden(self):
+        cl = self._cl()
+        assert cl._delivery_within_window({"updated_at": "not-a-date"}, 6) is True
+
+    def test_falls_back_to_created_at(self):
+        cl = self._cl()
+        assert cl._delivery_within_window({"created_at": self._iso(10)}, 6) is False
