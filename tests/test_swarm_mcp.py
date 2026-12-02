@@ -12,6 +12,7 @@ and skipped unless GBRAIN_TEST_INTEGRATION=1.
 from __future__ import annotations
 
 import asyncio
+import datetime
 import importlib
 
 import pytest
@@ -24,6 +25,7 @@ from services.swarm_mcp.outbox import (
 )
 from services.swarm_mcp.server import _REQUEST_AUTH
 from services.swarm_mcp.worker import (
+    _PROMPT_MAX,
     _format_virtual_prompt,
     _load_gateways,
     _render_payload_content,
@@ -37,7 +39,9 @@ def test_payload_content_rendered_inline():
                "deliverable": "a short answer", "_origin_task": "x::y"}
     prompt = _format_virtual_prompt("alice", "bob", "t::1", payload)
     assert "what breaks?" in prompt and "a short answer" in prompt
-    assert "_origin_task" not in prompt  # internal keys stay hidden
+    # Internal keys stay hidden: assert on the VALUE (the key name also
+    # appears in the ACTIONS template text).
+    assert "x::y" not in prompt
 
 
 def test_render_skips_title_body_and_empty():
@@ -48,7 +52,46 @@ def test_render_skips_title_body_and_empty():
 def test_long_prompt_clamped_with_hint():
     prompt = _format_virtual_prompt("a", "b", "t::big", {"big": "word " * 1500})
     assert len(prompt) <= 4096
-    assert "get_delivery" in prompt
+    assert "truncated" in prompt
+
+
+def test_truncation_keeps_actions_and_ack():
+    # Oversized payload content must not eat the ACTIONS block (swarm.ack).
+    for to_agent in ("bob", "coordinator-agent"):
+        prompt = _format_virtual_prompt("a", to_agent, "t::big", {"big": "word " * 1500})
+        assert len(prompt) <= _PROMPT_MAX
+        assert "ACTIONS" in prompt
+        assert 'swarm.ack(task_id="t::big")' in prompt
+        assert prompt.startswith(f"[Inter-agent from a -> {to_agent}]")
+
+
+def test_truncation_keeps_actions_with_huge_body():
+    prompt = _format_virtual_prompt("a", "bob", "t::b", {"title": "T", "body": "x" * 9000})
+    assert len(prompt) <= _PROMPT_MAX
+    assert 'swarm.ack(task_id="t::b")' in prompt
+
+
+def test_truncation_hint_names_no_disabled_tool():
+    # get_delivery is `all`-mode only; the default `core` agent cannot call it.
+    prompt = _format_virtual_prompt("a", "b", "t::big", {"big": "word " * 1500})
+    assert "get_delivery" not in prompt
+    assert "ask the sender" in prompt
+
+
+def test_render_hides_nested_internal_keys():
+    out = _render_payload_content(
+        {"ctx": {"_internal": "NESTED", "ok": "KEEP"},
+         "items": [{"_secret": "LISTED", "n": 1}, "plain"]}
+    )
+    assert "NESTED" not in out and "LISTED" not in out
+    assert "KEEP" in out and "plain" in out
+
+
+def test_render_tolerates_non_json_values_and_non_str_keys():
+    out = _render_payload_content({1: "numeric key", "when": datetime.date(2026, 1, 2),
+                                   "tags": {3, }})
+    assert "1: numeric key" in out
+    assert "2026-01-02" in out
 
 
 # --- Tool-gating helpers -----------------------------------------------------
