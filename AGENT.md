@@ -184,7 +184,7 @@ You should see template files (`CLAUDE.md.template`, `rules.md.template`, `mcp.j
 
 If any of those are missing → STOP and ask the user to re-clone. Path B cannot proceed without a complete `agent-template/`.
 
-Confirm the file tree matches `README.md`'s "What's in this repo" section. If files are missing, the user may have a partial clone or a corrupted checkout. STOP and ask them to re-clone.
+Confirm the file tree matches the "Что в репо" (repository tree) section of `docs/overview.md`. If files are missing, the user may have a partial clone or a corrupted checkout. STOP and ask them to re-clone.
 
 Confirm you have working internet access (for `apt` and `pip`) and that you can `ssh` from this machine to the user's VPS:
 

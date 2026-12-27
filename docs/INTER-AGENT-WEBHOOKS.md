@@ -2,7 +2,73 @@
 
 Когда агент A автономно будит агента B с задачей, между ними должен быть машинный канал. У gbrain это **webhook поверх `swarm_mcp`**. Этот документ — полная reference на обе стороны: как отправлять (`swarm.notify` + worker) и как принимать (listener на стороне агента-получателя).
 
-Стартовая точка для high-level понимания и зачем оно нужно — раздел [«Триггеры между агентами»](../README.md#триггеры-между-агентами-inter-agent-webhooks) в корневом README. Здесь — глубже: code, env, debugging.
+Самое короткое объяснение с картинкой – в [README](../README.md#как-агент-будит-другого). Здесь – глубже: code, env, debugging.
+
+---
+
+## Коротко: зачем и как подключить
+
+**Зачем это.** Если ты гоняешь 2+ агентов и хочешь чтобы они работали как команда, а не как набор изолированных терминалов – нужен механизм когда агент A автономно будит агента B с задачей. Иначе каждый trigger требует человека-посредника, и тебе придётся самому пересылать «координатор сказал, кодер сделай вот это» – это убивает смысл многоагентной системы.
+
+**gbrain делает это через webhook-доставку поверх swarm_mcp.** Один MCP-вызов – и доставка происходит автоматически без участия человека: worker раз в 5 секунд проверяет очередь и отправляет готовое. Принцип agent-native: API между агентами, не GUI.
+
+### Схема
+
+```
+Агент A (любой runtime)
+    │
+    │ mcp__gbrain-swarm__notify(to_agent="B", payload={...})
+    ▼
+swarm_mcp server (VPS)
+    │
+    │ enqueue в outbox (state machine: pending → acked|failed)
+    ▼
+swarm_mcp worker (VPS)
+    │
+    │ читает AGENT_GATEWAYS["B"] → POST на этот адрес
+    │ + Authorization: Bearer ИЛИ X-Hermes-Signature + X-Hermes-Timestamp
+    │ + JSON body с payload
+    ▼
+Webhook listener агента B (его runtime)
+    │
+    │ verify auth → парсит payload → инжектит в активную сессию
+    ▼
+Сессия агента B получает trigger
+    │
+    │ читает task из gbrain → выполняет → mcp__gbrain-swarm__ack(task_id)
+    ▼
+outbox запись помечена acked, цикл закрыт
+```
+
+Статус `acked` worker ставит сам, как только listener ответил 2xx. Он значит «доставлено», а не «сделано». Вызов `ack` из агента нужен, если он забрал сообщение сам, через `list_my_pending`.
+
+### Два готовых receiver-pattern
+
+**1. Claude Code через jarvis-channel plugin** – для агентов которые живут в `claude` CLI сессии.
+
+Plugin [`qwwiwi/dashi-plugin-claude-code`](https://github.com/qwwiwi/dashi-plugin-claude-code) поднимает HTTP listener (typically `:8089`), принимает webhook от swarm worker, инжектит payload как сообщение прямо в активную Claude Code сессию. Та обрабатывает как обычный пользовательский ввод, видит tools, отвечает. Deploy: один `npm install` + systemd unit (Linux) или launchd plist (macOS). Reverse SSH tunnel если listener за NAT.
+
+**2. Hermes Agent через локальный aiohttp listener** – для агентов на [Hermes Agent](https://github.com/NousResearch/hermes-agent) фреймворке.
+
+Hermes – это Telegram polling-bot, у него нет native webhook endpoint. Pattern: отдельный Python aiohttp/FastAPI listener стоит рядом с Hermes daemon (typically `127.0.0.1:8091`), принимает POST `/webhook`, верифицирует Bearer или HMAC, пишет payload в `~/.hermes/inbox/{timestamp}.json`. Hermes daemon забирает inbox через свой message handler. launchd plist обеспечивает KeepAlive после reboot. Шаблон listener: [`agent-template/scripts/webhook_listener.py`](../agent-template/scripts/webhook_listener.py).
+
+**Кастомный runtime?** Любой HTTP-listener поверх любого фреймворка подойдёт. Требования: POST `/webhook`, verify Bearer/HMAC, inject в твою runtime сессию. См. [раздел 6](#6-receiver-кастомный-runtime).
+
+### Setup нового агента – 3 шага
+
+1. **Deploy listener** для своего runtime (jarvis-channel ИЛИ Hermes ИЛИ кастом). Listener держит порт на localhost, верифицирует Bearer/HMAC, инжектит payload в сессию.
+2. **Зарегистрируй URL** в swarm worker на VPS – drop-in env `AGENT_GATEWAYS` в `/etc/systemd/system/gbrain-swarm-worker.service.d/webhook.conf`:
+   ```
+   AGENT_GATEWAYS={"alice":"http://127.0.0.1:8089/webhook","bob":"http://127.0.0.1:8091/webhook"}
+   ```
+   Опционально `AGENT_GATEWAY_AUTH` для per-agent secrets (см. §7 в [hermes-integration.md](hermes-integration.md)). Затем `sudo systemctl restart gbrain-swarm-worker`. Чтобы строка попала в службу, положи её под `[Service]` как `Environment=...`: полный пример в [разделе 3](#3-worker-setup--agent_gateways-env).
+3. **Smoke test**:
+   ```python
+   mcp__gbrain-swarm__notify(to_agent="alice", payload={"type":"ping","from":"tester"})
+   mcp__gbrain-swarm__get_delivery(task_id="<returned>")  # ожидаем status=acked
+   ```
+
+`get_delivery` виден только при `GBRAIN_TOOLS=all`: [таблица инструментов](overview.md#какие-инструменты-видит-агент).
 
 ---
 
@@ -21,17 +87,17 @@ swarm_mcp (FastAPI/FastMCP на VPS, :8766)
     ▼
 swarm_mcp worker (отдельный systemd unit, тот же VPS)
     │
-    │ poll'ит outbox каждые ~2s
+    │ poll'ит outbox каждые 5s
     │ берёт next pending → читает AGENT_GATEWAYS["B"] env
     ▼
-HTTP POST {AGENT_GATEWAYS["B"]}/webhook
+HTTP POST {AGENT_GATEWAYS["B"]}  (адрес целиком, вместе с /webhook)
     │
     │ Headers:
     │   Content-Type: application/json
     │   Authorization: Bearer <token>           (если AGENT_GATEWAY_AUTH=bearer:env:...)
     │   X-Hermes-Signature: sha256=<hex>        (если AGENT_GATEWAY_AUTH=hmac:env:...)
     │   X-Hermes-Timestamp: <unix>
-    │ Body: JSON с payload + task_id + from_agent
+    │ Body: JSON {agentId, message, chatId}; task_id, отправитель и payload – внутри текста message
     ▼
 Webhook listener на стороне агента B
     │
@@ -46,9 +112,9 @@ Webhook listener на стороне агента B
 worker помечает outbox: status=acked, цикл закрыт
 ```
 
-**Retry policy.** Worker делает до `max_attempts=5` попыток с exponential backoff (~10s, 30s, 60s, 120s, 300s между попытками). После 5 failures — `status=failed`. Manual replay через ручное `notify` с тем же payload (idempotent по task_id если передан).
+**Retry policy.** Worker делает до `max_attempts=5` попыток с exponential backoff (10s, 20s, 40s, 80s между попытками; потолок 300s). У `escalate` попыток 10. Ответ 4xx, кроме 429, – сразу `status=failed`, без повторов. Если адреса агента нет в `AGENT_GATEWAYS`, попытки тоже расходуются. После 5 failures — `status=failed`. Manual replay через ручное `notify` с тем же payload (idempotent по task_id если передан).
 
-**Failure alerting (важно — иначе провалы тихие).** По умолчанию `status=failed` виден только в БД и логах — доставка может молча встать, и ты узнаешь об этом, только когда что-то важное не сработает. Опасный режим: один раз gateway-конфиг разъехался и **11 доставок умерли незаметно за ~2 часа**. Лечится опциональным алертом: при каждом permanent-fail (4xx ИЛИ исчерпаны попытки) worker шлёт короткое Telegram-сообщение оператору. Конфиг — `ALERT_BOT_TOKEN` (отдельный бот, например мониторинговый) + `ALERT_CHAT_ID`. Реализация best-effort: алерты собираются внутри транзакции и шлются **после commit** (нет ложных алертов на rollback), параллельно с коротким таймаутом (не блокирует polling), с `html.escape` на тексте ошибки (тело gateway-ответа с `<` иначе ломает Telegram parse, и алерт теряется ровно там, где он нужен). Сбой самого алерта никогда не валит worker-цикл.
+**Failure alerting (важно — иначе провалы тихие).** По умолчанию `status=failed` виден только в БД и логах — доставка может молча встать, и ты узнаешь об этом, только когда что-то важное не сработает. Опасный режим: один раз gateway-конфиг разъехался и **11 доставок умерли незаметно за ~2 часа**. Лечится опциональным алертом. **В этом репозитории его пока нет**: `worker.py` не читает `ALERT_BOT_TOKEN` и `ALERT_CHAT_ID`. Ниже – описание схемы, если захочешь добавить сам: при каждом permanent-fail (4xx ИЛИ исчерпаны попытки) worker шлёт короткое Telegram-сообщение оператору. Конфиг — `ALERT_BOT_TOKEN` (отдельный бот, например мониторинговый) + `ALERT_CHAT_ID`. Реализация best-effort: алерты собираются внутри транзакции и шлются **после commit** (нет ложных алертов на rollback), параллельно с коротким таймаутом (не блокирует polling), с `html.escape` на тексте ошибки (тело gateway-ответа с `<` иначе ломает Telegram parse, и алерт теряется ровно там, где он нужен). Сбой самого алерта никогда не валит worker-цикл.
 
 ---
 
@@ -74,7 +140,7 @@ result = mcp__gbrain-swarm__notify(
 
 ### Что worker делает дальше
 
-Сразу после `notify` — запись в `delivery_outbox` со `status=pending`. Через ~2-10s worker подбирает её, читает `AGENT_GATEWAYS` env, делает POST. Если POST вернул 2xx — `status=acked`. Если 4xx/5xx или timeout (default 10s) — `attempts++`, ставит `next_retry_at`, попадёт в следующий цикл.
+Сразу после `notify` — запись в `delivery_outbox` со `status=pending`. В течение ~5s worker подбирает её, читает `AGENT_GATEWAYS` env, делает POST. Если POST вернул 2xx — `status=acked`. Если 4xx (кроме 429) — сразу `status=failed`. Если 5xx, 429 или timeout (10s) — `attempts++`, ставит `next_retry_at`, попадёт в следующий цикл.
 
 ### Debugging доставки
 
@@ -92,11 +158,10 @@ delivery = mcp__gbrain-swarm__get_delivery(task_id="nova::orion::abc123")
 #   "created_at": "...",
 #   "updated_at": "...",
 #   "next_retry_at": "...",
-#   "last_error": "ConnectionRefusedError(...)" | null,
 # }
 ```
 
-`status=failed` + `last_error` = либо listener мёртв, либо AGENT_GATEWAYS не указывает на правильный URL, либо auth не сходится. См. секцию «Debugging» ниже.
+Текст ошибки `get_delivery` не возвращает: в базе он не хранится, смотри `last_error` в логах worker'а (`journalctl -u gbrain-swarm-worker`). `status=failed` = либо listener мёртв, либо AGENT_GATEWAYS не указывает на правильный URL, либо auth не сходится. См. секцию «Debugging» ниже.
 
 ---
 
@@ -168,6 +233,31 @@ sudo systemctl daemon-reload && sudo systemctl enable --now channel-<agent>
 ## 5. Receiver: Hermes Agent через локальный aiohttp listener
 
 [Hermes Agent](https://github.com/NousResearch/hermes-agent) (NousResearch) запускается как `python -m hermes_cli.main gateway run` и long-poll'ит Telegram API. У него **нет native HTTP endpoint** на inbound webhook. Pattern — отдельный sidecar listener рядом с Hermes daemon.
+
+Hermes – это Telegram polling-bot, у него **нет native webhook endpoint**. Чтобы другие агенты могли триггерить Hermes через `mcp__gbrain-swarm__notify(to_agent="<hermes-agent-id>", ...)`, рядом с Hermes daemon ставится отдельный Python aiohttp listener:
+
+```
+swarm worker (VPS)                         Hermes host (Mac mini / Linux)
+    │                                              │
+    │  POST http://<host>:8091/webhook             │
+    │  Authorization: Bearer <token>               │
+    │  body: {"type":"task_assigned",...}          │
+    ├─────────────reverse SSH tunnel──────────────►│
+    │  -R 8091:127.0.0.1:8091                      │
+    │                                              ▼
+    │                                       webhook_listener.py
+    │                                       (aiohttp, :8091)
+    │                                              │
+    │                                              │ verify Bearer / HMAC
+    │                                              │ write ~/.hermes/inbox/{ts}.json
+    │                                              ▼
+    │                                       Hermes daemon
+    │                                       читает inbox/ → trigger
+```
+
+Шаблон listener'а: [`agent-template/scripts/webhook_listener.py`](../agent-template/scripts/webhook_listener.py) – минимальный aiohttp на ~80 строк с Bearer/HMAC verify и inbox dispatch. Запускается через launchd (macOS) или systemd (Linux), `KeepAlive=true` для рестарта после reboot.
+
+После запуска listener'а – зарегистрируй URL в swarm worker `AGENT_GATEWAYS` (см. [раздел 3](#3-worker-setup--agent_gateways-env)) и сделай smoke `notify` для проверки.
 
 ### Reference implementation
 
@@ -295,6 +385,10 @@ Reference: [`agent-template/scripts/webhook_listener.py`](../agent-template/scri
 
 Для всех остальных случаев — Bearer или HMAC mandatory.
 
+### Listener не выставляй наружу
+
+**Listener bind на 127.0.0.1**, не `0.0.0.0`. Если worker на VPS, а listener на ноутбуке – используй reverse SSH tunnel (`autossh -R 8091:127.0.0.1:8091`) или Tailscale. Не выставляй listener в публичный интернет: webhook без auth, открытый всем, = открытый RCE.
+
 ### Bot isolation hard rule
 
 Если у твоих агентов есть Telegram-боты — каждый агент использует **ТОЛЬКО** свой бот. Worker НЕ должен иметь возможность отправлять Telegram сообщения через чужие bot tokens как обходной путь. Это правило защищает от:
@@ -334,12 +428,25 @@ Bearer pattern не имеет replay protection. Если боишься replay
 
 ## 8. Debugging
 
+### Быстрая проверка
+
+```python
+# Куда делась доставка?
+mcp__gbrain-swarm__get_delivery(task_id="<id>")
+# → status: pending|acked|failed, attempts, next_retry_at (текст ошибки – в логах worker'а)
+
+# Worker логи на VPS:
+journalctl -u gbrain-swarm-worker --since "10 min ago" | grep <agent-name>
+
+# Retries: 5 attempts с exponential backoff, потом status=failed (нужен ручной replay).
+```
+
 ### Доставка зависла в pending
 
 ```python
 # Проверь delivery status
 delivery = mcp__gbrain-swarm__get_delivery(task_id="...")
-print(delivery)  # status, attempts, last_error
+print(delivery)  # status, attempts
 ```
 
 Если `status=pending, attempts=0` дольше 30s → worker не подбирает (либо worker умер, либо outbox lock). Проверь worker:
@@ -409,7 +516,7 @@ Listener должен быть idempotent — если worker делает retry
 
 ## 10. Cross-references
 
-- Корневой README раздел: [«Триггеры между агентами»](../README.md#триггеры-между-агентами-inter-agent-webhooks)
+- Корневой README, раздел: [«Как агент будит другого»](../README.md#как-агент-будит-другого)
 - jarvis-channel plugin (Claude Code receiver): [`qwwiwi/dashi-plugin-claude-code`](https://github.com/qwwiwi/dashi-plugin-claude-code)
 - Hermes outgoing HMAC + sidecar proxy: [`docs/hermes-integration.md`](hermes-integration.md)
 - Worker AGENT_GATEWAYS spec: [`docs/hermes-integration.md` §7](hermes-integration.md#7-outbound-hmac-swarm-worker)
