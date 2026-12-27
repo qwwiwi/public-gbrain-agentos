@@ -1,13 +1,15 @@
 # systemd unit templates
 
-Four service unit templates that `scripts/install.sh` renders and installs to `/etc/systemd/system/`:
+Service unit templates that `scripts/install.sh` renders and installs to `/etc/systemd/system/`:
 
 | Template | Installed name | Purpose |
 |---|---|---|
 | `memory-mcp.service.template` | `gbrain-memory-mcp.service` | Write-side MCP (port 8767) |
 | `recall-mcp.service.template` | `gbrain-recall-mcp.service` | Read-side MCP (port 8768) |
 | `swarm-mcp.service.template` | `gbrain-swarm-mcp.service` | Inter-agent event bus (port 8766) |
+| `swarm-worker.service.template` | `gbrain-swarm-worker.service` | Delivers swarm messages to agents |
 | `ingest-worker.service.template` | `gbrain-ingest-worker.service` | Vault file indexer |
+| `task-mcp.service.template` | `gbrain-task-mcp.service` | Task board; rendered, but not started by the installer |
 
 ## Placeholders
 
@@ -19,38 +21,25 @@ Templates use Jinja-style `{{NAME}}` placeholders that `install.sh` replaces via
 | `{{SERVICE_USER}}` | `gbrain` | System user that runs the services |
 | `{{ETC_DIR}}` | `/etc/gbrain` | Where `secrets.env` lives (mode 0600, owned by SERVICE_USER) |
 | `{{LOG_DIR}}` | `/var/log/gbrain` | Log directory (read-writable by service) |
-| `{{STATE_DIR}}` | `/var/lib/gbrain` | Mutable state (read-writable by service) |
+| `{{STATE_DIR}}` | `/var/lib/gbrain` | Mutable state and the downloaded search model |
+| `{{VAULT_ROOT}}` | `/opt/gbrain/vault` | The notes |
 
 All defaults come from `.env`. Override any of them before running `install.sh`.
 
 ## What `install.sh` does
 
-```bash
-for tpl in systemd/*.service.template; do
-  out_name="$(basename "$tpl" .service.template)"
-  rendered="/etc/systemd/system/gbrain-${out_name}.service"
-  sed \
-    -e "s|{{INSTALL_DIR}}|${INSTALL_DIR}|g" \
-    -e "s|{{SERVICE_USER}}|${SERVICE_USER}|g" \
-    -e "s|{{ETC_DIR}}|${ETC_DIR}|g" \
-    -e "s|{{LOG_DIR}}|${LOG_DIR}|g" \
-    -e "s|{{STATE_DIR}}|${STATE_DIR}|g" \
-    "$tpl" | sudo tee "$rendered" >/dev/null
-done
-sudo systemctl daemon-reload
-sudo systemctl enable --now gbrain-memory-mcp gbrain-recall-mcp gbrain-swarm-mcp gbrain-ingest-worker
-```
+It replaces the placeholders, writes each unit to `/etc/systemd/system/`, then enables and restarts the five services and checks that they answer. Use the installer rather than rendering the files by hand.
 
 ## Hardening notes
 
-All four units run with a tight sandbox:
+The units run with a tight sandbox:
 
 - `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome=yes` — minimum filesystem reach
 - `ReadWritePaths` allow-list only the vault + log + state dirs
 - `RestrictAddressFamilies` blocks raw sockets
 - `MemoryDenyWriteExecute` for MCP services (workers may JIT, so it's relaxed there)
 - `SystemCallFilter=@system-service` deny dangerous syscalls
-- `MemoryMax` caps memory: 256M for MCP services, 1G for the ingest worker (embeddings are heavier)
+- `MemoryMax` caps memory: 3G for recall and the ingest worker (both load the search model, about 2 GB each), 1G for memory and swarm, 512M for the swarm worker. These are ceilings, not what the services normally use
 
 If a service refuses to start with a syscall error, check `journalctl -u gbrain-<name>-mcp` for the offending syscall and consider whether to relax the filter or fix the upstream call.
 
@@ -59,7 +48,7 @@ If a service refuses to start with a syscall error, check `journalctl -u gbrain-
 After install:
 
 ```bash
-systemctl status gbrain-memory-mcp gbrain-recall-mcp gbrain-swarm-mcp gbrain-ingest-worker
+systemctl status gbrain-memory-mcp gbrain-recall-mcp gbrain-swarm-mcp gbrain-swarm-worker gbrain-ingest-worker
 journalctl -u gbrain-memory-mcp -n 50 --no-pager
 ss -tlnp | grep -E '876[678]'
 ```

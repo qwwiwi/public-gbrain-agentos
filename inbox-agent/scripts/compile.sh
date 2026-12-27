@@ -79,7 +79,14 @@ $(cat "$FILE")"
 
     OUTDIR="$COMPILED_DIR/$TYPE"
     mkdir -p "$OUTDIR"
+    # Raw notes of different months may share a name: take the next free one.
     OUTFILE="$OUTDIR/${SLUG}.md"
+    NUMBER=1
+    until (set -o noclobber; : > "$OUTFILE") 2>>"$LOG"; do
+        [ -e "$OUTFILE" ] || break  # not a name clash: the write below reports it
+        NUMBER=$((NUMBER + 1))
+        OUTFILE="$OUTDIR/${SLUG}-${NUMBER}.md"
+    done
 
     {
         echo "---"

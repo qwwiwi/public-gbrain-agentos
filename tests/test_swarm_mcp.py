@@ -113,12 +113,8 @@ _ALL_SWARM_TOOLS = _ALWAYS_ON_SWARM_TOOLS | _ALL_ONLY_SWARM_TOOLS
 
 
 def _registered_tool_names(mcp_instance) -> set[str]:
-    """Return the set of FastMCP tool names registered on an mcp instance.
-
-    Uses the smallest stable accessor available on FastMCP 2.x.
-    """
-    tools = asyncio.run(mcp_instance._list_tools())
-    return {t.name for t in tools}
+    """Return the set of FastMCP tool names registered on an mcp instance."""
+    return set(asyncio.run(mcp_instance.get_tools()))
 
 
 def _reload_swarm_server_with_tool_set(

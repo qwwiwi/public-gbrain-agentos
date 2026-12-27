@@ -60,19 +60,19 @@
 
 | Сервис | `core` (по умолчанию) | Добавляет `all` |
 |---|---|---|
-| memory | `create_decision_note`, `create_handoff`, `append_daily_log`, `supersede_decision` | `create_external_note`, `create_runbook_note`, `create_error_pattern_note`, `update_document`, `update_index`, шесть `slot_*` |
+| memory | `create_decision_note`, `create_handoff`, `append_daily_log`, `supersede_decision`, `create_external_note` | `create_runbook_note`, `create_error_pattern_note`, `update_document`, `update_index`, шесть `slot_*` |
 | recall | `recall`, `get`, `related`, `recent` | `stats`, `reindex_check` |
 | swarm | `notify`, `ack` | `broadcast`, `escalate`, `list_my_pending`, `get_delivery`, `list_recent_deliveries`, `stats` |
 | tasks | все 13 | – |
 
-Telegram-бот пишет в общую память через `create_external_note`. В наборе `core` этого инструмента нет, поэтому пересланное останется только на твоём компьютере. Чтобы включить полный набор, выполни на сервере:
+Telegram-бот пишет в общую память через `create_external_note`. Этот инструмент входит в `core`, так что для бота ничего включать не нужно. Полный набор нужен для инструментов из правой колонки. Чтобы включить его, выполни на сервере:
 
 ```bash
 echo 'GBRAIN_TOOLS=all' | sudo tee -a /etc/gbrain/secrets.env
 sudo systemctl restart gbrain-memory-mcp gbrain-recall-mcp gbrain-swarm-mcp
 ```
 
-`install.sh` при повторном запуске пишет `secrets.env` заново. После него добавь строку ещё раз.
+`install.sh` при повторном запуске эту строку сохраняет: он только добавляет в `secrets.env` и `.env` недостающие ключи, а записанные значения не трогает. Поменять значение – отредактируй файл на сервере.
 
 ## Какие проблемы это решает
 
@@ -164,18 +164,18 @@ sudo systemctl restart gbrain-memory-mcp gbrain-recall-mcp gbrain-swarm-mcp
 ## Требования
 
 **На VPS (оба пути):**
-- Ubuntu 22.04 LTS
-- 4 vCPU, 8 GB RAM (recall на 50k+ файлах требует RAM)
+- Ubuntu 22.04 или 24.04 LTS
+- 4 vCPU, 8 GB RAM (проверено на Ubuntu 24.04: с двумя загруженными моделями поиска занято около 3,7 ГБ; recall на 50k+ файлах требует больше)
 - 20 GB диск (vault + Postgres + эмбеддинги)
 - SSH-доступ (key-based)
-- Опционально: домен с A-record на VPS для TLS через Caddy. Без домена – через Tailscale или SSH-туннели.
+- Опционально: домен с A-record на VPS для TLS через Caddy. Без домена – через SSH-туннель (можно поверх Tailscale).
 
 **Локально (оба пути):**
 - macOS, Linux или WSL на Windows
 - Claude Code CLI (`claude`), Anthropic Max или аналогичный план
-- Python 3.11+
+- Python 3.11+; в Ubuntu и WSL ещё пакет `python3-venv` (в Ubuntu 24.04 это `python3.12-venv`), он нужен для `scripts/install-local.sh`
 - `crontab` (по умолчанию на Mac/Linux)
-- Tailscale (опционально, если без публичного домена)
+- Без публичного домена: открытый SSH-туннель до сервера (Tailscale – по желанию)
 
 **Дополнительно для Пути B:**
 - Папка `~/.claude-lab/<agent-id>/` на каждого агента (install-скрипт создаёт)

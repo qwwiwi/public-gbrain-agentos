@@ -15,7 +15,8 @@ fail() { printf '[smoke FAIL] %s\n' "$*" >&2; }
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
-if [ -f "$REPO_ROOT/.env" ]; then
+# A caller that names the ports (install.sh, as root) needs nothing from .env.
+if [ -z "${MCP_MEMORY_PORT:-}" ] && [ -f "$REPO_ROOT/.env" ]; then
   set -a
   # shellcheck disable=SC1091
   . "$REPO_ROOT/.env"
@@ -36,10 +37,27 @@ fi
 
 if [ -z "$ADMIN_TOKEN" ]; then
   log "no admin token available — running unauthenticated (expect 401 from services)"
-  AUTH_HDR=()
-else
-  AUTH_HDR=(-H "Authorization: Bearer ${ADMIN_TOKEN}")
 fi
+
+# MCP_RESOLVE=host:443:127.0.0.1 reaches a domain gateway on this server.
+: "${MCP_RESOLVE:=}"
+
+# post URL BODY: the response, then __HTTP__:<code>. The header with the token
+# goes through stdin: process arguments are visible to every user.
+post() {
+  local resolve=()
+  [ -z "$MCP_RESOLVE" ] || resolve=(--resolve "$MCP_RESOLVE")
+  if [ -n "$ADMIN_TOKEN" ]; then printf 'Authorization: Bearer %s\n' "$ADMIN_TOKEN"; fi \
+    | curl -sS \
+        --max-time 30 \
+        -w '\n__HTTP__:%{http_code}' \
+        -X POST "$1" \
+        "${resolve[@]}" \
+        -H "Content-Type: application/json" \
+        -H "Accept: application/json, text/event-stream" \
+        -H @- \
+        -d "$2" 2>&1 || true
+}
 
 # Build endpoint list: domain mode or localhost ports
 if [ -n "$MCP_BASE" ]; then
@@ -63,14 +81,7 @@ for ep in "${ENDPOINTS[@]}"; do
 
   body='{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 
-  resp=$(curl -sS \
-    --max-time 8 \
-    -w '\n__HTTP__:%{http_code}' \
-    -X POST "$url" \
-    -H "Content-Type: application/json" \
-    -H "Accept: application/json, text/event-stream" \
-    "${AUTH_HDR[@]}" \
-    -d "$body" 2>&1 || true)
+  resp="$(post "$url" "$body")"
 
   http_code="${resp##*__HTTP__:}"
   payload="${resp%__HTTP__:*}"
@@ -89,6 +100,18 @@ for ep in "${ENDPOINTS[@]}"; do
   if printf '%s' "$payload" | grep -qE '"tools"\s*:\s*\['; then
     if printf '%s' "$payload" | grep -qE '"name"\s*:\s*"[^"]+"'; then
       log "$name OK ($url)"
+      # A tool list comes without the model and the database; a search needs both.
+      if [ "$name" = recall ]; then
+        search="$(post "$url" '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"recall","arguments":{"query":"install check","limit":1}}}')"
+        if [ "${search##*__HTTP__:}" = 200 ] \
+           && printf '%s' "$search" | grep -qE '"isError"\s*:\s*false'; then
+          log "$name search OK"
+        else
+          fail "$name search does not work ($url)"
+          printf '  response: %s\n' "$(printf '%s' "${search%__HTTP__:*}" | head -c 300)"
+          failures=$((failures + 1))
+        fi
+      fi
     else
       fail "$name returned empty tools list ($url)"
       failures=$((failures + 1))

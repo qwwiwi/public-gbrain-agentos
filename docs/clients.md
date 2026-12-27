@@ -15,9 +15,9 @@ Bearer-ключ – это длинный секретный пароль аге
 
 Нативный путь. Claude Code поддерживает MCP через `.mcp.json` в корне workspace'а – выпустил Bearer, добавил серверы, и тулзы появляются в context window сами.
 
-1. Выпусти токен на сервере: `python scripts/issue-agent-token.py --agent <agent-id> --scopes read,write` – печатает raw Bearer **один раз**.
+1. Выпусти токен на сервере: `sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-agent-token.py --agent <agent-id> --scopes '20-daily,30-decisions,50-external,50-knowledge,70-runbooks,80-error-patterns,90-inbox'` – печатает raw Bearer **один раз**.
 
-   > `--scopes` – это список папок, куда агенту можно писать. Со значением `read,write` агент будет читать, но запись в папки не пройдёт. Для записи перечисли папки: `--scopes '20-daily,30-decisions,50-external,50-knowledge,70-runbooks,80-error-patterns,90-inbox'`. Для задач добавь `10-tasks`.
+   > `--scopes` – это список папок, где агент может писать и читать. Слова вроде `read` и `write` – не папки, скрипт их не примет. Для задач добавь `10-tasks`. Агенту, который только читает: `--scopes '' --read-scopes '*'`. Писать другим агентам и читать задачи он не сможет: [как выдать эти права](security.md#messages-between-agents-and-the-task-board).
 
 2. Добавь в `~/.claude-lab/<agent-id>/.claude/.mcp.json`:
 
@@ -48,7 +48,7 @@ Bearer-ключ – это длинный секретный пароль аге
    }
    ```
 
-   > Блок `gbrain-tasks` добавляй после того, как запустишь сервис задач: установщик его не запускает, а в шаблоне Caddy нет пути `/task/`. Порядок – в [task-mcp-integration.md](task-mcp-integration.md).
+   > Блок `gbrain-tasks` добавляй после того, как запустишь сервис задач: установщик его не запускает. Путь `/task/` в шаблоне Caddy уже есть. Порядок – в [task-mcp-integration.md](task-mcp-integration.md).
 
 3. Запусти `claude` в этом workspace'е. Проверь подключение: спроси «вызови `mcp__gbrain-recall__recall` с query=test, limit=1».
 4. (Путь B) Если ставишь через `agent-template/install.sh` – шаги 1–3 автоматизированы.
@@ -108,14 +108,22 @@ Hermes → http://localhost:9100/{memory,recall,swarm,task}/mcp
          https://gbrain.example.com/{memory,recall,swarm,task}/mcp
 ```
 
-Запуск (как было в старом README): `python scripts/hermes_signed_proxy.py --listen 0.0.0.0:9100 --upstream https://gbrain.example.com --secret-env GBRAIN_HMAC_SECRET --agent <agent-id>`.
+Запуск: один процесс обслуживает все сервисы, потому что proxy дописывает путь запроса к адресу из `--target`.
 
-> У текущего скрипта флаги другие: `--target`, `--secret-env`, `--host`, `--port`, и один запуск обслуживает один сервис. Рабочая команда – в [hermes-integration.md, раздел 5](hermes-integration.md#5-configure-hermes--hmac-via-local-sidecar-proxy).
+```bash
+# Один раз, в папке репозитория: в системном Python этих пакетов нет.
+python3 -m venv .venv && .venv/bin/pip install httpx starlette uvicorn
+
+export GBRAIN_HMAC_SECRET='<raw HMAC secret>'
+.venv/bin/python scripts/hermes_signed_proxy.py --target https://gbrain.example.com --secret-env GBRAIN_HMAC_SECRET --host 127.0.0.1 --port 9100
+```
+
+Адрес `127.0.0.1` не меняй: proxy подписывает любой запрос, который до него дошёл. Подробнее: [hermes-integration.md, раздел 5](hermes-integration.md#5-configure-hermes--hmac-via-local-sidecar-proxy).
 
 ### Выпуск HMAC-секрета
 
 ```bash
-python scripts/issue-hmac-secret.py --agent <agent-id>
+sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-hmac-secret.py --agent <agent-id>
 # Печатает raw HMAC secret ОДИН РАЗ в stdout, sha256 сохраняется в БД.
 # Скопируй secret в безопасное хранилище — больше его получить нельзя.
 ```

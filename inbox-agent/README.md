@@ -82,17 +82,13 @@ These three paths are wired through `bot.py`, `save-to-raw.sh`, and
 #    .claude/.mcp.json, optionally installs cron lines.
 bash scripts/install-local.sh
 
-# 2. Install bot deps in the workspace's venv (or your global Python).
-pip install -r inbox-agent/requirements.txt
-
-# 3. Start the bot:
+# 2. Start the bot (step 1 made its Python environment in $INBOX_AGENT_HOME/.venv):
 #    - quick test:
-python3 "$INBOX_AGENT_HOME/bot.py"
+"$INBOX_AGENT_HOME/.venv/bin/python" "$INBOX_AGENT_HOME/bot.py"
 #    - or as a service (Linux systemd user unit):
 cp "$INBOX_AGENT_HOME/inbox-bot.service.template" \
    ~/.config/systemd/user/inbox-bot.service
-# edit {{INBOX_AGENT_HOME}}, {{PRINCE_CHAT_ID}}, {{PYTHON_BIN}} in that file,
-# then:
+# edit {{INBOX_AGENT_HOME}} in that file, then:
 systemctl --user daemon-reload
 systemctl --user enable --now inbox-bot.service
 ```
@@ -111,9 +107,11 @@ after the render.
 
 ## Allowlist
 
-`bot.py` reads `PRINCE_CHAT_ID`. If it's a non-zero integer, only that
-Telegram user id may forward messages and receive replies. Set to `0` to
-disable the allowlist (not recommended — your bot URL is effectively public).
+`bot.py` reads `PRINCE_CHAT_ID` from the environment or from
+`${INBOX_AGENT_HOME}/.env`. Only that Telegram user id may forward messages and
+receive replies. Without it, or with something that is not a number, the bot
+does not start. `0` disables the allowlist (not recommended — your bot URL is
+effectively public).
 
 ## Categories
 

@@ -4,7 +4,7 @@ FAQ for the most common failures. Find your symptom, follow the fix. If your pro
 
 1. `journalctl -u gbrain-<service>-mcp -n 200 --no-pager` on the VPS
 2. `tail -200 ${INBOX_AGENT_HOME}/logs/*.log` locally
-3. Check Postgres: `psql -U gbrain -d gbrain -c "SELECT count(*) FROM documents;"` and `psql -U gbrain -d gbrain -c "SELECT count(*) FROM chunks WHERE embedding IS NOT NULL;"`
+3. Check Postgres: `sudo -u gbrain psql -d gbrain -c "SELECT count(*) FROM documents;"` and `sudo -u gbrain psql -d gbrain -c "SELECT count(*) FROM chunks WHERE embedding IS NOT NULL;"`
 
 ---
 
@@ -19,10 +19,10 @@ FAQ for the most common failures. Find your symptom, follow the fix. If your pro
    ```bash
    TOKEN="<your-token>"
    HASH=$(echo -n "$TOKEN" | sha256sum | cut -d' ' -f1)
-   psql -U gbrain -d gbrain -c "SELECT agent, revoked_at FROM agent_tokens WHERE token_sha256 = '$HASH';"
+   sudo -u gbrain psql -d gbrain -c "SELECT agent, revoked_at FROM agent_tokens WHERE token_sha256 = '$HASH';"
    ```
 
-2. If no row → re-issue the token: `python scripts/issue-agent-token.py --agent <name> --scopes '...'`.
+2. If no row → re-issue the token: `sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-agent-token.py --agent <name> --scopes '...'`.
 3. If revoked_at is set → the token was revoked. Issue a new one.
 4. If row exists and not revoked but you still get 401, the AuthCaptureMiddleware likely is not loaded. See "Q: AuthCaptureMiddleware missing" below.
 
@@ -42,7 +42,7 @@ Common causes:
 
 - **FastEmbed model not downloaded.** First start downloads ~1GB. If the network was flaky, it may have failed silently. Look for `huggingface_hub` errors in the log. Fix: `sudo -u gbrain /opt/gbrain/.venv/bin/python -c "from fastembed import TextEmbedding; TextEmbedding('intfloat/multilingual-e5-large')"` to force the download with visible output.
 
-- **You wrote the file directly to the filesystem.** The ingest worker is **not** a filesystem watcher — it polls the `embedding_jobs` table, and only `memory_mcp` writes jobs to that table. A file dropped into `${VAULT_ROOT}/50-external/test.md` by hand is invisible to the worker. Fix: either call `memory_mcp.update_document(path=...)` from an authenticated agent, or insert the job manually: `psql -U gbrain -d gbrain -c "INSERT INTO documents(path, body, source_type, agent, scope) VALUES ('<path>', '<body>', 'external', 'admin', '50-external') RETURNING id;"` followed by `INSERT INTO embedding_jobs(doc_id, status) VALUES (<id>, 'pending') ON CONFLICT DO NOTHING;`.
+- **You wrote the file directly to the filesystem.** The ingest worker is **not** a filesystem watcher — it polls the `embedding_jobs` table, and only `memory_mcp` writes jobs to that table. A file dropped into `${VAULT_ROOT}/50-external/test.md` by hand is invisible to the worker. Fix: either call `memory_mcp.update_document(path=...)` from an authenticated agent, or insert the job manually: `sudo -u gbrain psql -d gbrain -c "INSERT INTO documents(path, body, source_type, agent, scope) VALUES ('<path>', '<body>', 'external', 'admin', '50-external') RETURNING id;"` followed by `INSERT INTO embedding_jobs(doc_id, status) VALUES (<id>, 'pending') ON CONFLICT DO NOTHING;`.
 
 - **Permissions on the new file.** The `gbrain` user must be able to read the file. Fix: `sudo chown -R gbrain:gbrain ${VAULT_ROOT}`.
 
@@ -88,7 +88,7 @@ After fixing, `sudo systemctl reload caddy` and watch logs.
 **Diagnosis chain:**
 
 1. **Is `bot.py` actually running?** `pgrep -af 'inbox-agent/bot.py'` should return a single PID. If empty, restart it (see Step 8 of AGENT.md / setup.md). If multiple, kill the duplicates — competing pollers race on `getUpdates`.
-2. **Is the bot token valid?** `curl -sS "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getMe" | jq .`. Expect `ok: true` and the bot's username. `401 Unauthorized` means the token in `${INBOX_AGENT_HOME}/.env` is wrong or BotFather revoked it.
+2. **Is the bot token valid?** `printf 'url = "https://api.telegram.org/bot%s/getMe"\n' "$(cat "$INBOX_AGENT_HOME/secrets/telegram-bot-token")" | curl -sS -K - | jq .`. Expect `ok: true` and the bot's username. `401 Unauthorized` means the token in `${INBOX_AGENT_HOME}/secrets/telegram-bot-token` is wrong or BotFather revoked it. A bot that exits at once with a message about `PRINCE_CHAT_ID` needs your numeric id in `${INBOX_AGENT_HOME}/.env`.
 3. **Is your user_id allowlisted?** `grep PRINCE_CHAT_ID ${INBOX_AGENT_HOME}/.env` must match the user_id `@userinfobot` reports for you. The bot silently ignores everyone else — no log entry, no ack.
 4. **Bot log:** `tail -50 ${INBOX_AGENT_HOME}/logs/bot.log`. Look for `Application started`, `Handler invoked`, or any tracebacks. Common: `RuntimeError: This Application is already running` (duplicate poller) or `Conflict: terminated by other getUpdates` (another instance somewhere — see point 1).
 5. **Privacy mode + group chats.** If you're forwarding from a group chat where the bot lives with privacy ON, the bot only sees `/commands`, DMs, replies, and @mentions. Either DM the bot directly, or `@BotFather → /setprivacy → Disable`.
@@ -102,9 +102,9 @@ After fixing, `sudo systemctl reload caddy` and watch logs.
 **Diagnosis chain:**
 
 1. **Did the dual-write attempt succeed?** `tail -200 ${INBOX_AGENT_HOME}/logs/save-to-raw.log`. The hook logs the HTTP status returned by `memory_mcp.create_external_note`. A `200` means brain accepted it. A `401`/`403`/`5xx` means the brain rejected it — read the body to see why.
-2. **Is the `.mcp.json` Bearer correct?** `cat ${INBOX_AGENT_HOME}/.claude/.mcp.json | jq '.mcpServers["gbrain-memory"]'`. Confirm the URL matches your VPS (`https://mcp.<your-domain>/memory/mcp` or `http://<tailscale-ip>:8767/mcp`) and the bearer header is non-empty. If you see literal `${MCP_HOST}` / `${AGENT_TOKEN}` placeholders, re-run `bash scripts/install-local.sh` — `envsubst` did not substitute.
-3. **VPS reachability:** `curl -sS -H "Authorization: Bearer $(jq -r '.mcpServers["gbrain-memory"].headers.Authorization' ${INBOX_AGENT_HOME}/.claude/.mcp.json | cut -d' ' -f2)" https://mcp.<your-domain>/recall/mcp/` (or the Tailscale equivalent). Expect 406 with an MCP error body — that proves the upstream is alive and your token works. 401 → wrong token. Connection refused → firewall blocks 443 (or 8767 on Tailscale).
-4. **Did the embedding job run?** On the VPS: `psql -U gbrain -d gbrain -c "SELECT id, status, created_at FROM embedding_jobs ORDER BY id DESC LIMIT 5;"`. A `pending` job that hasn't moved in minutes means the ingest worker is stuck — see "ingest-worker is not embedding new files" above.
+2. **Is the `.mcp.json` Bearer correct?** `cat ${INBOX_AGENT_HOME}/.claude/.mcp.json | jq '.mcpServers["gbrain-memory"]'`. Confirm the URL matches your VPS (`https://mcp.<your-domain>/memory/mcp` or, without a domain, `http://127.0.0.1:8765/memory/mcp` through the SSH tunnel) and the bearer header is non-empty. If you see literal `${MCP_HOST}` / `${AGENT_TOKEN}` placeholders, re-run `bash scripts/install-local.sh` — `envsubst` did not substitute.
+3. **VPS reachability:** check that the server answers and accepts the token (the token is passed on stdin, not on the command line): `jq -r '"Authorization: " + .mcpServers["gbrain-memory"].headers.Authorization' "$INBOX_AGENT_HOME/.claude/.mcp.json" | curl -sS -o /dev/null -w '%{http_code}\n' -H @- -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' https://mcp.<your-domain>/recall/mcp` (without a domain: `http://127.0.0.1:8765/recall/mcp`, with the SSH tunnel open). `200` – fine. `401` → wrong token. No answer → firewall blocks 443, or the SSH tunnel is not running.
+4. **Did the embedding job run?** On the VPS: `sudo -u gbrain psql -d gbrain -c "SELECT id, status, created_at FROM embedding_jobs ORDER BY id DESC LIMIT 5;"`. A `pending` job that hasn't moved in minutes means the ingest worker is stuck — see "ingest-worker is not embedding new files" above.
 5. **Scope check.** `recall.recent` filters by scope. The hook writes scope `50-external` by default — if your `classifier.yaml` rerouted the URL to `50-knowledge` or `90-inbox`, change the recall call accordingly.
 
 ---
@@ -126,7 +126,7 @@ After fixing, `sudo systemctl reload caddy` and watch logs.
 3. **If `documents` row exists but `embedded_chunks = 0`** — the embedding step has not happened yet. Check the queue: `SELECT status, count(*) FROM embedding_jobs WHERE doc_id = <id> GROUP BY status;`. If `pending` is stuck, look at `journalctl -u gbrain-ingest-worker -f` for embedding errors (most often FastEmbed cache missing).
 4. **If `documents` and `chunks` rows both exist but no recall results** — the query may not be matching anywhere. Try a broader query, or use `recall.recent(scope='...')` to confirm the entry is visible.
 5. **You wrote the file by hand instead of via memory-mcp.** Direct filesystem writes are not picked up. See the previous FAQ ("ingest-worker is not embedding new files").
-6. **HNSW index missing.** `psql -U gbrain -d gbrain -c "\\d chunks"` and confirm an HNSW index on `chunks.embedding` exists, plus a GIN index on `documents.body_tsv` / `chunks.content_tsv`. If not, re-run `migrations/002_indexes.sql`.
+6. **HNSW index missing.** `sudo -u gbrain psql -d gbrain -c "\\d chunks"` and confirm an HNSW index on `chunks.embedding` exists, plus a GIN index on `documents.body_tsv` / `chunks.content_tsv`. If not, re-run `migrations/002_indexes.sql`.
 
 ---
 
@@ -170,9 +170,9 @@ Common causes:
 ## Q: How do I add a new agent?
 
 ```bash
-sudo -u gbrain python /opt/gbrain/scripts/issue-agent-token.py \
+sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-agent-token.py \
   --agent <new-agent-name> \
-  --scopes 'comma,separated,scope,list'
+  --scopes '30-decisions,90-inbox'
 ```
 
 Capture the printed token, add it to that agent's `.mcp.json` under each MCP server config:
@@ -205,10 +205,10 @@ Restart the agent. Confirm with one call: `recall.stats()` should succeed.
 **Revoke:**
 
 ```bash
-sudo -u gbrain python /opt/gbrain/scripts/issue-agent-token.py --agent <name> --revoke
+sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-agent-token.py --agent <name> --revoke
 ```
 
-**Rotate without downtime:** issue a new token, update the agent's `.mcp.json`, restart the agent, then revoke the old one. See `docs/security.md` "Token issuance and rotation" for the full procedure.
+**Rotate:** issue a new token for the same agent and put it into the agent's `.mcp.json`, then restart the agent. The old token stops working at once (each agent has one token), so do not run `--revoke` afterwards: it would cancel the new one. Full steps, including the `admin` token: `docs/security.md`, "Token issuance and rotation".
 
 ---
 
@@ -296,8 +296,8 @@ Hard-deleting markdown is supported but irreversible. Always back up before prun
 **Diagnosis chain:**
 
 1. **Bearer wrong.** Open `~/.claude-lab/<agent-id>/.claude/.mcp.json` and confirm the `Authorization: Bearer <token>` header is the actual token from `scripts/issue-agent-token.py --agent <agent-id> ...` — not the literal `<AGENT_BEARER>` placeholder, not the inbox-agent's token, not another agent's. Each agent has its own.
-2. **Bearer not in DB.** On the VPS: `psql -U gbrain -d gbrain -c "SELECT agent, can_write_scopes, can_read_scopes, revoked_at FROM agent_tokens WHERE agent='<agent-id>';"`. `revoked_at` should be `NULL`. Read scope should include `*` (default) or the scope you are querying.
-3. **Brain unreachable.** From the local workstation: `curl -sS -H "Authorization: Bearer <token>" https://<MCP_HOST>/recall/mcp/`. Expect HTTP 406 with an MCP error body — that proves both upstream and token are working. 401 → wrong token (or revoked). Connection refused → firewall, DNS, or Tailscale down.
+2. **Bearer not in DB.** On the VPS: `sudo -u gbrain psql -d gbrain -c "SELECT agent, can_write_scopes, can_read_scopes, revoked_at FROM agent_tokens WHERE agent='<agent-id>';"`. `revoked_at` should be `NULL`. Read scope should include `*` (default) or the scope you are querying.
+3. **Brain unreachable.** Run the reachability command from the section above ("VPS reachability"): `200` – upstream and token work, `401` – wrong or revoked token, no answer – firewall, DNS or Tailscale down.
 4. **Scope mismatch.** A `recall.recent(scope='30-decisions')` call returns nothing if no agent has written to `30-decisions` yet. Try `recall.recent(scope='50-external')` to see at minimum the inbox-agent's forwards.
 5. **Token issued but workspace cached the old config.** Restart the Claude Code session — `.mcp.json` is read on launch.
 
@@ -353,7 +353,7 @@ What you should not do: edit `~/.claude/CLAUDE.md` to add agent-specific rules (
 
 **Diagnosis:**
 
-1. `psql -U gbrain -d gbrain -c "\d chunks"` and `\d documents` — confirm an HNSW index on `chunks.embedding` and GIN indexes on `documents.body_tsv` / `chunks.content_tsv`.
+1. `sudo -u gbrain psql -d gbrain -c "\d chunks"` and `\d documents` — confirm an HNSW index on `chunks.embedding` and GIN indexes on `documents.body_tsv` / `chunks.content_tsv`.
 2. `EXPLAIN ANALYZE` your recall query (look at `services/recall_mcp/search.py` for the actual SQL). If a sequential scan appears, indexes are missing.
 3. Vault size: how many rows? `SELECT count(*) FROM documents;` and `SELECT count(*) FROM chunks;`. Over 100k documents (≈500k+ chunks) starts to push the 8 GB box.
 4. Other processes on the VPS eating RAM: `htop`, look for whatever is hogging memory.

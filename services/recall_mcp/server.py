@@ -23,7 +23,7 @@ from fastmcp import FastMCP
 # Ensure parent package is importable when running as module
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from services.shared.asgi_auth import HermesAwareAuthMiddleware
+from services.shared.asgi_auth import HermesAwareAuthMiddleware, ingress_verifier
 from services.shared.config import Config
 from services.shared.db import close_pool, get_pool
 
@@ -46,7 +46,7 @@ _vault_root: Path = Path("/opt/gbrain/vault")
 # Module-level config: read once so register_tools can see env-driven values.
 # Lifespan() refreshes _vault_root from a fresh Config() at startup if the
 # environment changes between import and run.
-config = Config(mcp_port=int(os.environ.get("MCP_PORT", str(DEFAULT_PORT))))
+config = Config(mcp_port=int(os.environ.get("MCP_PORT") or DEFAULT_PORT))
 
 
 @asynccontextmanager
@@ -54,7 +54,7 @@ async def lifespan(server: FastMCP) -> AsyncIterator[dict[str, Any]]:
     """Initialize asyncpg pool and FastEmbed model on startup."""
     global _pool, _embed_model, _vault_root
 
-    config = Config(mcp_port=int(os.environ.get("MCP_PORT", str(DEFAULT_PORT))))
+    config = Config(mcp_port=int(os.environ.get("MCP_PORT") or DEFAULT_PORT))
     _vault_root = Path(config.vault_root)
 
     logger.info("Starting recall-mcp: loading asyncpg pool")
@@ -122,6 +122,11 @@ register_tools(
 )
 
 
+async def _verify_pool() -> asyncpg.Pool:
+    """Pool for the credential check at the door."""
+    return await get_pool(config)
+
+
 class AuthCaptureMiddleware(HermesAwareAuthMiddleware):
     """ASGI middleware: capture Bearer or Hermes HMAC auth into ContextVar.
 
@@ -132,13 +137,13 @@ class AuthCaptureMiddleware(HermesAwareAuthMiddleware):
     """
 
     def __init__(self, app):
-        super().__init__(app, _REQUEST_AUTH)
+        super().__init__(app, _REQUEST_AUTH, ingress_verifier(_verify_pool))
 
 
 def main() -> None:
     """Entry point for recall-mcp server."""
     import uvicorn
-    port = int(os.environ.get("MCP_PORT", str(DEFAULT_PORT)))
+    port = int(os.environ.get("MCP_PORT") or DEFAULT_PORT)
     host = os.environ.get("MCP_HOST", "0.0.0.0")
     logger.info("Starting recall-mcp on %s:%d (with auth middleware)", host, port)
     app = mcp.http_app(transport="streamable-http")

@@ -32,7 +32,7 @@ The authorization key (session file) was used under two different IP addresses s
 
 **Решение:**
 1. Убить ВСЕ процессы с Telethon: `ps aux | grep telethon | grep -v grep`
-2. Сгенерировать новую сессию: `python3 session_string_generator.py`
+2. Сгенерировать новую сессию: `bash generate-session.sh` (в папке telegram-chip; сам создаёт `.venv` и ставит зависимости)
 3. Обновить session string ВЕЗДЕ (все .env файлы)
 4. Запустить ТОЛЬКО telegram-chip-api — все остальные скрипты ходят через HTTP API
 
@@ -102,7 +102,7 @@ journalctl -u telegram-chip-api -n 50
 
 ```bash
 cd /path/to/telegram-chip
-python3 session_string_generator.py
+bash generate-session.sh   # сам создаёт .venv и ставит зависимости
 ```
 
 Скрипт запросит код подтверждения из Telegram. После генерации обновить:

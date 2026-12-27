@@ -3,44 +3,52 @@
 # Rendered by scripts/install.sh with envsubst: ${DOMAIN}, ${ACME_EMAIL}
 # Output: /etc/caddy/Caddyfile.d/gbrain.caddy
 #
+# DOMAIN is the full host name of this gateway, e.g. mcp.example.com.
 # DNS prerequisite: ${DOMAIN} must resolve to this host's public IP.
 # Port 80 must be reachable for ACME HTTP-01 challenge.
 # If you front this with Cloudflare, set the DNS record to DNS-only (grey cloud) —
 # CDN proxies buffer SSE and break streamable-http MCP transport.
 
-mcp.{$DOMAIN} {
-    tls {$ACME_EMAIL}
+${DOMAIN} {
+    tls ${ACME_EMAIL}
 
+    # handle_path strips the /<service> prefix: every service serves /mcp.
     # SSE / streamable-http: disable response buffering so events flush immediately.
     # Without this, MCP clients see hangs on long-lived streams.
 
-    @memory path /memory/*
-    handle @memory {
+    handle_path /memory/* {
         reverse_proxy 127.0.0.1:8767 {
             flush_interval -1
             header_up Host {upstream_hostport}
         }
     }
 
-    @recall path /recall/*
-    handle @recall {
+    handle_path /recall/* {
         reverse_proxy 127.0.0.1:8768 {
             flush_interval -1
             header_up Host {upstream_hostport}
         }
     }
 
-    @swarm path /swarm/*
-    handle @swarm {
+    handle_path /swarm/* {
         reverse_proxy 127.0.0.1:8766 {
             flush_interval -1
             header_up Host {upstream_hostport}
         }
     }
 
-    # Default: friendly banner for browser hits and uptime probes.
+    # The installer does not start the task service: docs/task-mcp-integration.md.
+    handle_path /task/* {
+        reverse_proxy 127.0.0.1:8769 {
+            flush_interval -1
+            header_up Host {upstream_hostport}
+        }
+    }
+
+    # The one public answer, for browser hits and uptime probes: a name, with no
+    # versions or internals. Everything under the prefixes needs a token.
     handle {
-        respond "gbrain MCP gateway: /memory/mcp /recall/mcp /swarm/mcp" 200
+        respond "gbrain MCP gateway" 200
     }
 
     log {

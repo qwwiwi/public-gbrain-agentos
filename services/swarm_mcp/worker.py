@@ -52,7 +52,7 @@ BATCH_SIZE = 20
 # Configure with env: OWNER_CHAT_ID (Telegram chat for forwarded prompts),
 # COORDINATOR_AGENT (agent name used as the loop-prevention sink),
 # GATEWAY_WEBHOOK_TOKEN (Bearer token if your gateway enforces auth).
-OWNER_CHAT_ID = int(os.environ.get("OWNER_CHAT_ID", "0"))
+OWNER_CHAT_ID = int(os.environ.get("OWNER_CHAT_ID") or "0")
 GATEWAY_TOKEN = os.environ.get("GATEWAY_WEBHOOK_TOKEN", "")
 COORDINATOR_AGENT = os.environ.get("COORDINATOR_AGENT", "coordinator-agent")
 

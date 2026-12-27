@@ -3,7 +3,7 @@
 #
 # Linux (systemd user unit, recommended):
 #   1. cp inbox-agent/inbox-bot.service.template ~/.config/systemd/user/inbox-bot.service
-#   2. edit {{INBOX_AGENT_HOME}} and {{PYTHON_BIN}} below
+#   2. edit {{INBOX_AGENT_HOME}} below (the bot reads PRINCE_CHAT_ID from its .env)
 #   3. systemctl --user daemon-reload
 #   4. systemctl --user enable --now inbox-bot.service
 #   5. journalctl --user -u inbox-bot -f
@@ -13,8 +13,7 @@
 # Alternative if you don't want systemd: `nohup python3 bot.py &` or run inside
 # tmux/screen. Or `@reboot` in your crontab:
 #   @reboot INBOX_AGENT_HOME=$HOME/.claude-lab/inbox-agent \
-#           PRINCE_CHAT_ID=<your_id> \
-#           /usr/bin/python3 $HOME/.claude-lab/inbox-agent/bot.py \
+#           $HOME/.claude-lab/inbox-agent/.venv/bin/python $HOME/.claude-lab/inbox-agent/bot.py \
 #           >> $HOME/.claude-lab/inbox-agent/logs/bot.log 2>&1 &
 
 [Unit]
@@ -25,9 +24,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 Environment=INBOX_AGENT_HOME={{INBOX_AGENT_HOME}}
-Environment=PRINCE_CHAT_ID={{PRINCE_CHAT_ID}}
 WorkingDirectory={{INBOX_AGENT_HOME}}
-ExecStart={{PYTHON_BIN}} {{INBOX_AGENT_HOME}}/bot.py
+ExecStart={{INBOX_AGENT_HOME}}/.venv/bin/python {{INBOX_AGENT_HOME}}/bot.py
 Restart=on-failure
 RestartSec=5
 StandardOutput=append:{{INBOX_AGENT_HOME}}/logs/bot.log

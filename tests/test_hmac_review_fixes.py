@@ -515,6 +515,12 @@ async def test_memory_create_decision_note_real_handler_via_hmac(
             self.pool.execute_calls.append((query, args))
             return "OK"
 
+        async def fetchrow(self, query, *args):
+            return await self.pool.fetchrow(query, *args)
+
+        async def fetchval(self, query, *args):
+            return await self.pool.fetchval(query, *args)
+
     class _TxCM:
         async def __aenter__(self):
             return None

@@ -81,16 +81,16 @@ The agent row must already exist in `agent_tokens` (created by
 
 ```bash
 # First issue — refuses to clobber an existing secret.
-python scripts/issue-hmac-secret.py --agent tyrande
+sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-hmac-secret.py --agent tyrande
 
 # Rotate — overwrites the previous secret.
-python scripts/issue-hmac-secret.py --agent tyrande --rotate
+sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-hmac-secret.py --agent tyrande --rotate
 ```
 
 The raw secret is printed **once** on stdout. Capture it immediately:
 
 ```bash
-SECRET=$(python scripts/issue-hmac-secret.py --agent tyrande)
+SECRET=$(sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-hmac-secret.py --agent tyrande)
 echo "$SECRET" >> /etc/gbrain/hmac-secrets.txt  # operator-controlled, mode 0600
 ```
 
@@ -128,7 +128,8 @@ sudo systemctl restart gbrain-memory-mcp gbrain-recall-mcp gbrain-swarm-mcp
 Verify with the doctor:
 
 ```bash
-python scripts/gbrain_doctor.py
+# The doctor reads the same environment as the services (secrets.env is root-only).
+sudo sh -c 'cd /opt/gbrain; while IFS= read -r line; do case $line in [A-Z]*=*) export "$line";; esac; done < /etc/gbrain/secrets.env; exec runuser -u gbrain -- .venv/bin/python scripts/gbrain_doctor.py'
 # expect: hmac_secret_health [PASS] 1 HMAC agent(s) healthy: ['tyrande']
 ```
 
@@ -175,8 +176,11 @@ Start the proxy (one per MCP target, or one with separate path-based
 fan-out):
 
 ```bash
+# Once, in the repo checkout: the system Python does not have these packages.
+python3 -m venv .venv && .venv/bin/pip install httpx starlette uvicorn
+
 export GBRAIN_PROXY_HMAC_SECRET='<raw secret from step 2>'
-python scripts/hermes_signed_proxy.py \
+.venv/bin/python scripts/hermes_signed_proxy.py \
     --target https://mcp.example.com/memory/mcp \
     --secret-env GBRAIN_PROXY_HMAC_SECRET \
     --host 127.0.0.1 \
@@ -304,7 +308,7 @@ new secret is in place.
 1. **Issue a new secret** on the MCP host:
 
    ```bash
-   python scripts/issue-hmac-secret.py --agent tyrande --rotate
+   sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-hmac-secret.py --agent tyrande --rotate
    ```
 
    The old `hmac_secret_sha256` is overwritten in place; the previous
@@ -321,7 +325,7 @@ new secret is in place.
 4. **Verify**:
 
    ```bash
-   python scripts/gbrain_doctor.py | grep hmac_secret_health
+   sudo sh -c 'cd /opt/gbrain; while IFS= read -r line; do case $line in [A-Z]*=*) export "$line";; esac; done < /etc/gbrain/secrets.env; exec runuser -u gbrain -- .venv/bin/python scripts/gbrain_doctor.py' | grep hmac_secret_health
    ```
 
 If rotation must happen with **zero downtime**, fall back to Bearer

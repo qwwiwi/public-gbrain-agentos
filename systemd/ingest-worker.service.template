@@ -10,6 +10,12 @@ Group={{SERVICE_USER}}
 WorkingDirectory={{INSTALL_DIR}}
 Environment=PYTHONPATH={{INSTALL_DIR}}
 Environment=FASTEMBED_CACHE_DIR={{STATE_DIR}}/fastembed
+# fastembed itself reads this name: the model install.sh downloaded.
+Environment=FASTEMBED_CACHE_PATH={{STATE_DIR}}/fastembed
+# The download libraries write under HOME and HF_HOME. The home of the service
+# user is read-only here (ProtectSystem=strict), so both point into STATE_DIR.
+Environment=HOME={{STATE_DIR}}
+Environment=HF_HOME={{STATE_DIR}}/huggingface
 EnvironmentFile={{ETC_DIR}}/secrets.env
 ExecStart={{INSTALL_DIR}}/.venv/bin/python -m services.ingest_worker.worker
 Restart=on-failure
@@ -23,13 +29,14 @@ ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-ReadWritePaths={{INSTALL_DIR}}/vault {{LOG_DIR}} {{STATE_DIR}}
+ReadWritePaths={{VAULT_ROOT}} {{LOG_DIR}} {{STATE_DIR}}
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 LockPersonality=yes
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
-# FastEmbed multilingual-e5-large is ~1.1GB resident.
-MemoryMax=2G
+# With multilingual-e5-large loaded this service reached 2G on a clean server
+# (MemoryPeak, which counts the cached model files), so the limit is 3G.
+MemoryMax=3G
 
 [Install]
 WantedBy=multi-user.target

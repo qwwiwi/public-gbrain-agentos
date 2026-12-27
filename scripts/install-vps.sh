@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install-vps.sh — driver that runs install.sh on a remote Ubuntu 22.04 VPS.
+# install-vps.sh — driver that runs install.sh on a remote Ubuntu 22.04 or 24.04 VPS.
 #
 # Usage:
 #   bash scripts/install-vps.sh user@host [--key /path/to/key]
@@ -11,7 +11,7 @@
 #   4. Stream output back to the caller
 #
 # Prerequisites on the local machine: rsync, ssh.
-# Prerequisites on the remote: ssh access with sudo, Ubuntu 22.04.
+# Prerequisites on the remote: ssh access with sudo, Ubuntu 22.04 or 24.04.
 
 set -euo pipefail
 
@@ -75,6 +75,7 @@ rsync -az --delete \
   --exclude '*.pyc' \
   --exclude 'secrets/' \
   --exclude '.env' \
+  --exclude '/.sanitize-private' \
   "$REPO_ROOT/" "$REMOTE:/tmp/gbrain-install/"
 
 # Push .env if it exists locally — operator decides whether to keep it

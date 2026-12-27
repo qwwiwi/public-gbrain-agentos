@@ -33,6 +33,7 @@ from typing import Union
 
 import asyncpg
 
+from services.memory_mcp.path_guard import ALLOWED_SCOPES
 from services.shared.hmac_sign import compute_digest
 
 logger = logging.getLogger(__name__)
@@ -198,6 +199,56 @@ def restrict_read_scopes(
             f"Agent '{agent_ctx.agent}' cannot read any of: {requested_scopes}"
         )
     return allowed
+
+
+# ---------------------------------------------------------------------------
+# Swarm and task board
+# ---------------------------------------------------------------------------
+
+SWARM_SCOPE = "swarm"
+TASKS_SCOPE = "10-tasks"
+
+# Write scopes that change notes or the task board. Working agents' tokens have
+# one, a recall-only token has none. Tokens issued before SWARM_SCOPE existed
+# rely on this; SWARM_SCOPE and 'slots' are left out so that they grant only
+# what their names say.
+_WORKING_SCOPES = ALLOWED_SCOPES | {TASKS_SCOPE, "*"}
+
+
+def _is_working_agent(agent_ctx: AgentContext) -> bool:
+    return not _WORKING_SCOPES.isdisjoint(agent_ctx.write_scopes)
+
+
+def require_swarm_change(agent_ctx: AgentContext) -> None:
+    """Allow sending, acknowledging and escalating deliveries.
+
+    Raises:
+        PermissionError: If the token has neither the ``swarm`` scope nor a
+            write scope of a working agent.
+    """
+    if SWARM_SCOPE in agent_ctx.write_scopes or _is_working_agent(agent_ctx):
+        return
+    raise PermissionError(
+        f"Agent '{agent_ctx.agent}' may not change deliveries: add the "
+        f"'{SWARM_SCOPE}' write scope to its token (docs/security.md)"
+    )
+
+
+def require_task_read(agent_ctx: AgentContext) -> None:
+    """Allow reading tasks, their history and agent statuses.
+
+    A ``*`` read scope is about notes and does not count here.
+
+    Raises:
+        PermissionError: If the token has neither the ``10-tasks`` read scope
+            nor a write scope of a working agent.
+    """
+    if TASKS_SCOPE in agent_ctx.read_scopes or _is_working_agent(agent_ctx):
+        return
+    raise PermissionError(
+        f"Agent '{agent_ctx.agent}' may not read tasks: add the "
+        f"'{TASKS_SCOPE}' read scope to its token (docs/security.md)"
+    )
 
 
 # ---------------------------------------------------------------------------

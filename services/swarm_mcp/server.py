@@ -12,10 +12,12 @@ from fastmcp import FastMCP
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from services.shared.asgi_auth import HermesAwareAuthMiddleware
+from services.shared.asgi_auth import HermesAwareAuthMiddleware, ingress_verifier
 from services.shared.auth import (
+    AgentContext,
     AuthValue,
     authenticate_captured,
+    require_swarm_change,
     resolve_request_identity,
 )
 from services.shared.config import Config
@@ -48,12 +50,12 @@ class AuthCaptureMiddleware(HermesAwareAuthMiddleware):
     """
 
     def __init__(self, app):
-        super().__init__(app, _REQUEST_AUTH)
+        super().__init__(app, _REQUEST_AUTH, ingress_verifier(lambda: _get_pool()))
 
 
 @asynccontextmanager
 async def lifespan(server: FastMCP) -> AsyncIterator[dict[str, object]]:
-    config = Config(mcp_port=int(os.environ.get("MCP_PORT", str(DEFAULT_PORT))))
+    config = Config(mcp_port=int(os.environ.get("MCP_PORT") or DEFAULT_PORT))
     pool = await get_pool(config)
     n_recovered = await outbox.bootstrap_recovery(pool)
     logger.info(
@@ -90,11 +92,11 @@ def _gated_tool(tool_name: str, **kwargs):
 
 
 async def _get_pool() -> asyncpg.Pool:
-    config = Config(mcp_port=int(os.environ.get("MCP_PORT", str(DEFAULT_PORT))))
+    config = Config(mcp_port=int(os.environ.get("MCP_PORT") or DEFAULT_PORT))
     return await get_pool(config)
 
 
-async def _resolve_caller(ctx: Any, pool: asyncpg.Pool) -> str:
+async def _resolve_context(ctx: Any, pool: asyncpg.Pool) -> AgentContext:
     """Authenticate the calling agent via Bearer token or Hermes HMAC.
 
     Delegates to :func:`services.shared.auth.resolve_request_identity`
@@ -106,13 +108,24 @@ async def _resolve_caller(ctx: Any, pool: asyncpg.Pool) -> str:
     — the ContextVar is the source of truth once the ASGI middleware
     has run.
     """
-    config = Config(mcp_port=int(os.environ.get("MCP_PORT", str(DEFAULT_PORT))))
-    agent_ctx = await resolve_request_identity(
+    config = Config(mcp_port=int(os.environ.get("MCP_PORT") or DEFAULT_PORT))
+    return await resolve_request_identity(
         _REQUEST_AUTH,
         pool,
         hmac_auth_enabled=config.hmac_auth_enabled,
         tolerance_seconds=config.hmac_timestamp_tolerance_seconds,
     )
+
+
+async def _resolve_caller(ctx: Any, pool: asyncpg.Pool) -> str:
+    """The authenticated caller, for tools that only read the queue."""
+    return (await _resolve_context(ctx, pool)).agent
+
+
+async def _resolve_changer(ctx: Any, pool: asyncpg.Pool) -> str:
+    """The authenticated caller, if the token may change deliveries."""
+    agent_ctx = await _resolve_context(ctx, pool)
+    require_swarm_change(agent_ctx)
     return agent_ctx.agent
 
 
@@ -129,7 +142,7 @@ async def notify(
     Returns: {task_id, status}. Idempotent on task_id (re-enqueue is no-op).
     """
     pool = await _get_pool()
-    from_agent = await _resolve_caller(ctx, pool)
+    from_agent = await _resolve_changer(ctx, pool)
     tid = await outbox.enqueue(pool, from_agent, to_agent, payload, task_id, max_attempts)
     await log_audit(pool, from_agent, "notify", {"to": to_agent, "task_id": tid}, "ok", 0)
     return {"task_id": tid, "status": "pending"}
@@ -139,7 +152,7 @@ async def notify(
 async def ack(task_id: str, ctx: Any = None) -> dict[str, Any]:
     """Acknowledge a delivery — moves status to acked. Idempotent."""
     pool = await _get_pool()
-    caller = await _resolve_caller(ctx, pool)
+    caller = await _resolve_changer(ctx, pool)
     async with pool.acquire() as conn:
         ok = await outbox.mark_acked(conn, task_id)
     await log_audit(pool, caller, "ack", {"task_id": task_id, "ok": ok}, "ok", 0)
@@ -155,7 +168,7 @@ async def broadcast(
 ) -> dict[str, Any]:
     """Enqueue payload to multiple agents. Returns {task_ids: {agent: task_id}}."""
     pool = await _get_pool()
-    from_agent = await _resolve_caller(ctx, pool)
+    from_agent = await _resolve_changer(ctx, pool)
     task_ids: dict[str, str] = {}
     for to in agents:
         tid = await outbox.enqueue(pool, from_agent, to, payload, None, max_attempts)
@@ -176,7 +189,7 @@ async def escalate(
     enriched["_priority"] = "high"
     enriched["_escalation_reason"] = reason
     pool = await _get_pool()
-    from_agent = await _resolve_caller(ctx, pool)
+    from_agent = await _resolve_changer(ctx, pool)
     tid = await outbox.enqueue(pool, from_agent, to_agent, enriched, None, max_attempts=10)
     await log_audit(pool, from_agent, "escalate", {"to": to_agent, "reason": reason, "task_id": tid}, "ok", 0)
     return {"task_id": tid, "status": "pending", "priority": "high"}
@@ -226,11 +239,16 @@ async def list_my_pending(limit: int = 20, ctx: Any = None) -> list[dict[str, An
     return await outbox.list_pending_for(pool, me, limit)
 
 
-if __name__ == "__main__":
+def main() -> None:
+    """Entry point for swarm-mcp server."""
     import uvicorn
-    port = int(os.environ.get("MCP_PORT", str(DEFAULT_PORT)))
+    port = int(os.environ.get("MCP_PORT") or DEFAULT_PORT)
     host = os.environ.get("MCP_HOST", "0.0.0.0")
     logger.info("Starting swarm-mcp on %s:%d (with auth middleware)", host, port)
     app = mcp.http_app(transport="streamable-http")
     app = AuthCaptureMiddleware(app)
     uvicorn.run(app, host=host, port=port, log_level="info")
+
+
+if __name__ == "__main__":
+    main()

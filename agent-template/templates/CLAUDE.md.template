@@ -66,7 +66,7 @@ I am one agent in a swarm. **All coordination with the other agents goes through
 
 Concretely, every session:
 - **Recall before acting.** Before a non-trivial task, `recall(query)` the shared brain -- a teammate may have already solved it, decided it, or hit the error I am about to hit. Local memory is a fallback, not the source.
-- **Notify, don't assume.** To hand work to another agent or report a result they need, use `swarm.notify(to_agent, payload)` / `broadcast` / `escalate`. Pull my own inbox with `list_my_pending` at session start and `ack` what I handle.
+- **Notify, don't assume.** To hand work to another agent or report a result they need, use `swarm.notify(to_agent, payload)` / `broadcast` / `escalate`. Pull my own inbox with `list_my_pending` at session start and `ack` what I handle. A recall-only token may not send or `ack` messages or read tasks: if I am refused, the owner grants `swarm` / `10-tasks` (gbrain `docs/security.md`).
 - **Write decisions/runbooks/error-patterns to memory**, not just to local markdown -- so the next agent (or the next me) retrieves them instead of relearning.
 - **Track work through tasks** (`task_*`) so state is visible to the whole swarm, not trapped in my session.
 

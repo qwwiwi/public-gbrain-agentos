@@ -30,6 +30,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -40,10 +41,12 @@ from aiohttp import web
 # Config
 # ---------------------------------------------------------------------------
 
-PORT = int(os.environ.get("WEBHOOK_PORT", "8091"))
+PORT = int(os.environ.get("WEBHOOK_PORT") or "8091")
 BIND_HOST = "127.0.0.1"  # Hardcoded — see security note in module docstring.
-TOLERANCE = int(os.environ.get("HMAC_TOLERANCE_SECONDS", "300"))
+TOLERANCE = int(os.environ.get("HMAC_TOLERANCE_SECONDS") or "300")
 INBOX_DIR = Path(os.environ.get("INBOX_DIR", "~/.hermes/inbox")).expanduser()
+# task_id goes into a file name. Swarm ids look like "from::to::<hex>".
+SAFE_TASK_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 
 BEARER_FILE = os.environ.get("WEBHOOK_BEARER_FILE")
 HMAC_FILE = os.environ.get("WEBHOOK_HMAC_SECRET_FILE")
@@ -51,8 +54,6 @@ HMAC_FILE = os.environ.get("WEBHOOK_HMAC_SECRET_FILE")
 # ---------------------------------------------------------------------------
 # Logging — redact secrets before they hit stdout/stderr
 # ---------------------------------------------------------------------------
-
-import re
 
 _TOXIC = re.compile(
     r"(Bearer\s+\S+|sk-[A-Za-z0-9_-]+|hmac_[A-Za-z0-9]+|password=\S+)",
@@ -150,6 +151,12 @@ async def handle_webhook(request: web.Request) -> web.Response:
 
     task_id = payload.get("task_id") or payload.get("_task_id") or "no-id"
     from_agent = payload.get("from_agent") or payload.get("from") or "unknown"
+    if not SAFE_TASK_ID.fullmatch(str(task_id)):
+        log.warning("refused unsafe task_id from %s: %.80r", request.remote, task_id)
+        return web.Response(
+            status=400,
+            text="invalid task_id: use 1-128 characters from A-Z a-z 0-9 _ . : -",
+        )
 
     # Inject step — adapt to your runtime.
     # Default: drop a JSON file in INBOX_DIR. Your runtime picks it up.

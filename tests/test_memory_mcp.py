@@ -638,6 +638,9 @@ class FakeConn:
     async def execute(self, query: str, *args):  # noqa: ANN001
         return await self.pool.execute(query, *args)
 
+    async def fetchval(self, query: str, *args):  # noqa: ANN001
+        return await self.pool.fetchval(query, *args)
+
 
 class FakePool:
     """Fake asyncpg pool that lets tests control fetchrow/fetch/execute output.

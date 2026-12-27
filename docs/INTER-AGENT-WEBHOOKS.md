@@ -178,7 +178,7 @@ sudoedit /etc/systemd/system/gbrain-swarm-worker.service.d/webhook.conf
 
 ```ini
 [Service]
-Environment="AGENT_GATEWAYS={\"alice\":\"http://127.0.0.1:8089/webhook\",\"bob\":\"http://127.0.0.1:8091/webhook\",\"carol\":\"http://10.0.0.5:8089/webhook\"}"
+Environment="AGENT_GATEWAYS={\"alice\":\"http://127.0.0.1:8089/webhook\",\"bob\":\"http://127.0.0.1:8091/webhook\",\"carol\":\"http://carol.example.internal:8089/webhook\"}"
 Environment="AGENT_GATEWAY_AUTH={\"alice\":\"bearer:env:ALICE_WEBHOOK_TOKEN\",\"bob\":\"hmac:env:BOB_WEBHOOK_HMAC\",\"carol\":\"none\"}"
 Environment="ALICE_WEBHOOK_TOKEN=<raw_token>"
 Environment="BOB_WEBHOOK_HMAC=<raw_hmac_secret>"
@@ -264,9 +264,9 @@ swarm worker (VPS)                         Hermes host (Mac mini / Linux)
 См. [`agent-template/scripts/webhook_listener.py`](../agent-template/scripts/webhook_listener.py) — минимальный aiohttp listener (~80 строк) который:
 
 1. Слушает `POST /webhook` на `127.0.0.1:8091` (configurable через `WEBHOOK_PORT` env)
-2. Верифицирует Bearer (из `WEBHOOK_BEARER` env) ИЛИ HMAC (из `WEBHOOK_HMAC_SECRET` env) — в зависимости от того что задано
-3. Парсит JSON body, добавляет `received_at` timestamp
-4. Пишет в `~/.hermes/inbox/{timestamp}_{from_agent}.json`
+2. Верифицирует Bearer (токен из файла, путь в `WEBHOOK_BEARER_FILE`) ИЛИ HMAC (секрет из файла, путь в `WEBHOOK_HMAC_SECRET_FILE`) — в зависимости от того что задано
+3. Парсит JSON body, добавляет `received_at` timestamp; `task_id` попадает в имя файла, поэтому принимаются только 1–128 символов из `A-Z a-z 0-9 _ . : -`, на остальное ответ `400` с этим же правилом
+4. Пишет в `~/.hermes/inbox/{timestamp}_{from_agent}_{task_id}.json` (папку меняет `INBOX_DIR`)
 5. Возвращает `200 OK` (idempotent — повторный POST с тем же task_id безопасен)
 
 Hermes daemon забирает inbox через свой native message handler (или через cron-pickup-script, в зависимости от твоей версии). Если у тебя кастомная версия Hermes — настрой свой pickup в зависимости от того как у тебя интегрируется внешний message source.
@@ -279,6 +279,10 @@ mkdir -p ~/.secrets
 echo "<raw_webhook_token>" > ~/.secrets/atlas-webhook.token
 chmod 600 ~/.secrets/atlas-webhook.token
 
+# Listener'у нужен aiohttp, в системном python3 его нет:
+python3 -m venv ~/hermes-agents/atlas/.venv
+~/hermes-agents/atlas/.venv/bin/pip install aiohttp
+
 # 2. launchd plist:
 cat > ~/Library/LaunchAgents/ai.gbrain.hermes-webhook.plist <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -288,14 +292,14 @@ cat > ~/Library/LaunchAgents/ai.gbrain.hermes-webhook.plist <<'PLIST'
     <key>Label</key><string>ai.gbrain.hermes-webhook</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/bin/python3</string>
+        <string>/Users/YOU/hermes-agents/atlas/.venv/bin/python</string>
         <string>/Users/YOU/hermes-agents/atlas/scripts/webhook_listener.py</string>
     </array>
     <key>EnvironmentVariables</key>
     <dict>
         <key>WEBHOOK_PORT</key><string>8091</string>
         <key>WEBHOOK_BEARER_FILE</key><string>/Users/YOU/.secrets/atlas-webhook.token</string>
-        <key>HERMES_INBOX_DIR</key><string>/Users/YOU/.hermes/inbox</string>
+        <key>INBOX_DIR</key><string>/Users/YOU/.hermes/inbox</string>
     </dict>
     <key>KeepAlive</key><true/>
     <key>RunAtLoad</key><true/>
@@ -317,6 +321,9 @@ curl -X POST http://127.0.0.1:8091/webhook \
 ### Setup на Linux (systemd)
 
 ```ini
+# Сначала, от пользователя hermes: listener'у нужен aiohttp, в системном python3 его нет
+#   python3 -m venv /home/hermes/hermes-agents/atlas/.venv
+#   /home/hermes/hermes-agents/atlas/.venv/bin/pip install aiohttp
 # /etc/systemd/system/hermes-webhook.service
 [Unit]
 Description=Hermes inbound webhook listener
@@ -327,7 +334,7 @@ Requires=network-online.target
 Type=simple
 User=hermes
 WorkingDirectory=/home/hermes/hermes-agents/atlas
-ExecStart=/usr/bin/python3 /home/hermes/hermes-agents/atlas/scripts/webhook_listener.py
+ExecStart=/home/hermes/hermes-agents/atlas/.venv/bin/python /home/hermes/hermes-agents/atlas/scripts/webhook_listener.py
 EnvironmentFile=/etc/hermes/webhook.env
 Restart=on-failure
 RestartSec=10
@@ -341,7 +348,7 @@ WantedBy=multi-user.target
 ```
 WEBHOOK_PORT=8091
 WEBHOOK_BEARER_FILE=/etc/hermes/webhook.token
-HERMES_INBOX_DIR=/home/hermes/.hermes/inbox
+INBOX_DIR=/home/hermes/.hermes/inbox
 ```
 
 ### Reverse SSH tunnel (если worker НЕ может достучаться напрямую)

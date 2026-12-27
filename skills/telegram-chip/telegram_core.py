@@ -41,11 +41,11 @@ from telethon.tl.types import (
 # Load environment variables
 load_dotenv()
 
-TELEGRAM_API_ID = int(os.getenv("TELEGRAM_API_ID", "0"))
+TELEGRAM_API_ID = int(os.getenv("TELEGRAM_API_ID") or "0")
 TELEGRAM_API_HASH = os.getenv("TELEGRAM_API_HASH", "")
-TELEGRAM_SESSION_NAME = os.getenv("TELEGRAM_SESSION_NAME", "telegram_session")
+TELEGRAM_SESSION_NAME = os.getenv("TELEGRAM_SESSION_NAME") or "telegram_session"
 
-LOCK_PATH = os.getenv("TELEGRAM_CORE_LOCK_PATH", "/tmp/telegram-core.lock")
+LOCK_PATH = os.getenv("TELEGRAM_CORE_LOCK_PATH") or "/tmp/telegram-core.lock"
 
 from media_info import (  # noqa: E402  (local module, after env load)
     TRANSCRIBABLE_KINDS,
@@ -56,14 +56,14 @@ from media_info import (  # noqa: E402  (local module, after env load)
 
 # ---- Media download / transcription settings (additive, 2026-10-16) ----
 SKILL_DIR = Path(__file__).resolve().parent
-MEDIA_CACHE_DIR = Path(os.getenv("CHIP_MEDIA_CACHE_DIR", str(SKILL_DIR / "media-cache")))
-MEDIA_MAX_BYTES = int(os.getenv("CHIP_MEDIA_MAX_BYTES", str(50 * 1024 * 1024)))
+MEDIA_CACHE_DIR = Path(os.getenv("CHIP_MEDIA_CACHE_DIR") or SKILL_DIR / "media-cache")
+MEDIA_MAX_BYTES = int(os.getenv("CHIP_MEDIA_MAX_BYTES") or 50 * 1024 * 1024)
 MEDIA_DOWNLOAD_TIMEOUT_S = 300.0
 # Groq Whisper transcription.
 GROQ_TRANSCRIBE_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 GROQ_MAX_BYTES = 25 * 1024 * 1024
-GROQ_MODEL = os.getenv("CHIP_TRANSCRIBE_MODEL", "whisper-large-v3-turbo")
-GROQ_LANGUAGE = os.getenv("CHIP_TRANSCRIBE_LANGUAGE", "ru")
+GROQ_MODEL = os.getenv("CHIP_TRANSCRIBE_MODEL") or "whisper-large-v3-turbo"
+GROQ_LANGUAGE = os.getenv("CHIP_TRANSCRIBE_LANGUAGE") or "ru"
 GROQ_KEY_FILE_CANDIDATES = [
     SKILL_DIR / "secrets" / "groq-api-key",
     Path.home() / ".secrets" / "groq-api-key",

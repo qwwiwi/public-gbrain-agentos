@@ -8,7 +8,8 @@ What this system protects, what it does not, and how to keep an unintentional mi
 
 **What is protected:**
 
-- All traffic to MCP services is Bearer-authenticated. A request without a valid `Authorization: Bearer <token>` header returns 401. A token whose scopes do not include the target write folder returns 403.
+- Every request to an MCP service needs a valid credential: `Authorization: Bearer <token>`, or a Hermes signature ([clients.md](clients.md)). Without one the service answers 401 before anything else happens, so the list of tools and the server name and version are not shown either. A tool call that writes to a folder outside the token's scopes is refused, and so is one that changes messages between agents or reads tasks without that right.
+- One address is public on purpose: `/` of the Caddy gateway answers the words `gbrain MCP gateway`, for a browser check or an uptime monitor. It shows no version, no paths and nothing about your notes.
 - Caddy + Let's Encrypt provides TLS for all public-facing traffic. Bearer tokens never traverse plain HTTP in normal operation.
 - Postgres is reachable only on localhost (`pg_hba.conf` default in Ubuntu's `postgresql-16` package). Services authenticate to it with a password.
 - The vault is filesystem-owned by the `gbrain` system user, mode 750. Only `gbrain` and root can read.
@@ -17,7 +18,7 @@ What this system protects, what it does not, and how to keep an unintentional mi
 
 - **The admin agent token has full power.** It can issue new tokens for any agent with any scopes, read every vault entry, and write into any folder. Treat it like a root SSH key.
 - **The Postgres password has full power.** Anyone with Postgres-superuser-equivalent access can `DROP TABLE`, alter the schema, or read tokens (the sha256 column does not protect against a chosen-prefix attack if the password is leaked).
-- **A compromised local workstation owns its agent tokens.** The inbox-agent token lives in `${INBOX_AGENT_HOME}/.env` — if your laptop is stolen and unlocked, the attacker can write into `50-external` and `90-inbox`.
+- **A compromised local workstation owns its agent tokens.** The inbox-agent token lives in `${INBOX_AGENT_HOME}/.claude/.mcp.json` — if your laptop is stolen and unlocked, the attacker can write into `50-external` and `90-inbox`.
 - **The brain VPS is a single point of failure.** No HA, no read replicas, no geo-redundancy. If the VPS is compromised, the attacker has everything.
 - **The vault contains whatever you put into it.** If you forward private messages to the bot, those messages are in `vault/50-external/` in plain text. Anyone with read access to the vault filesystem can read them. Encrypt the volume if the threat model demands it.
 
@@ -28,14 +29,14 @@ What this system protects, what it does not, and how to keep an unintentional mi
 **Issue:**
 
 ```bash
-python scripts/issue-agent-token.py \
+sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-agent-token.py \
   --agent <name> \
-  --scopes 'comma,separated,list'
+  --scopes '30-decisions,90-inbox'
 ```
 
 Prints the raw token once to stdout. Store it in a password manager. Never paste it into a chat, never commit it, never echo it back to logs.
 
-The scopes argument restricts which vault folders the agent can write into. A `recall-only` agent gets no scopes (`--scopes ''`). A scoped writer gets only the folders it needs:
+The scopes argument restricts which vault folders the agent can write into. A `recall-only` agent gets no write folders but still needs read scopes (`--scopes '' --read-scopes '*'`). A scoped writer gets only the folders it needs:
 
 | Agent role | Suggested scopes |
 |---|---|
@@ -43,23 +44,54 @@ The scopes argument restricts which vault folders the agent can write into. A `r
 | Inbox-agent (Telegram bot) | `30-decisions, 50-external, 50-knowledge, 90-inbox` |
 | Coder agent (writes runbooks, error-patterns) | `30-decisions, 70-runbooks, 80-error-patterns, 90-inbox` |
 | Reviewer agent | `30-decisions, 80-error-patterns, 90-inbox` |
-| Read-only research agent | (empty — recall works without write scopes) |
+| Read-only research agent | (empty write scopes, `--read-scopes '*'`) |
+
+If you leave `--read-scopes` out, the agent reads the same folders it writes. If you pass it empty (`--read-scopes ''`), the agent cannot read notes at all.
+
+**What a recall-only token (`--scopes '' --read-scopes '*'`) can do:**
+
+- search and read all notes; it cannot create or change any;
+- it cannot send, acknowledge or escalate messages between agents, and cannot read tasks, task history or agent statuses, unless you give it that right by name (below);
+- with `GBRAIN_TOOLS=all` it can still read the message queue of all agents (`stats`, `get_delivery`, `list_recent_deliveries`, `list_my_pending`), message bodies included, and list its own slots (changing them needs `slots`). Leave `GBRAIN_TOOLS` at its default `core` if a token must not see other agents' messages.
+
+### Messages between agents and the task board
+
+| Right | Tools | Who has it |
+|---|---|---|
+| Change deliveries | `notify`, `ack`, `broadcast`, `escalate` | `swarm` in the write scopes, or a working agent |
+| Read the task board | `task_get`, `task_list`, `task_history`, `agent_status`, `agent_list` | `10-tasks` in the read scopes, or a working agent |
+
+A **working agent** is one whose write scopes hold a vault folder, `10-tasks` or `*`. So tokens issued before this rule to agents that write keep working unchanged. A `*` in the **read** scopes is about notes and grants neither right. Changing tasks still needs `10-tasks` in the write scopes ([task-mcp-integration.md](task-mcp-integration.md)).
+
+To give a recall-only agent one of these rights without replacing its token, run on the server (leave out the line you do not need):
+
+```bash
+sudo -u gbrain psql -d gbrain -c "UPDATE agent_tokens SET can_write_scopes = array_append(can_write_scopes, 'swarm') WHERE agent='<name>' AND NOT ('swarm' = ANY(can_write_scopes));"
+sudo -u gbrain psql -d gbrain -c "UPDATE agent_tokens SET can_read_scopes = array_append(can_read_scopes, '10-tasks') WHERE agent='<name>' AND NOT ('10-tasks' = ANY(can_read_scopes));"
+```
+
+The change applies from the next request. For a new token, name the rights when you issue it: `--scopes 'swarm' --read-scopes '*,10-tasks'`.
+
+An agent that only receives messages still gets them without any right: the worker marks a delivery as done when the receiver accepts it. It needs `swarm` to call `ack` itself, or to work through `list_my_pending`.
 
 **Revoke:**
 
 ```bash
-python scripts/issue-agent-token.py --agent <name> --revoke
+sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-agent-token.py --agent <name> --revoke
 ```
 
 Sets `revoked_at = now()`. The next auth check excludes the row.
 
-**Rotate** (replace without downtime):
+**Rotate** (give the same agent a new token):
 
-1. Issue a new token: `python scripts/issue-agent-token.py --agent <name> --scopes '...'` (this leaves the old one valid).
-2. Update the agent's `.mcp.json` with the new token.
-3. Restart the agent.
-4. Wait long enough to confirm the new token works (1 minute is plenty).
-5. Revoke the old token: `python scripts/issue-agent-token.py --agent <name> --revoke`. This revokes ALL active tokens for that agent by default — pass `--revoke-id <id>` if you want only the old one.
+Each agent has exactly one token. When you issue a new one, the old one stops working at once, so the agent is cut off until it gets the new token. Do **not** run `--revoke` afterwards: it would cancel the token you have just issued.
+
+1. Note the agent's current folders, because issuing replaces them too: `sudo -u gbrain psql -d gbrain -c "SELECT can_write_scopes, can_read_scopes FROM agent_tokens WHERE agent='<name>';"`
+2. Pick a quiet moment and issue the new token with the same folders: `sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-agent-token.py --agent <name> --scopes '...' --read-scopes '...'`
+3. Put the new token into the agent's `.mcp.json`.
+4. Restart the agent and check that it can reach the brain.
+
+The `admin` token is also saved in `/opt/gbrain/secrets/admin.token`, and the installer uses that file for its final check. To rotate it, run `sudo rm /opt/gbrain/secrets/admin.token` and then the installer again: it issues a new one and saves it there.
 
 ---
 
@@ -107,18 +139,18 @@ internet ---> :443 Caddy ---> :8767/8/6 (localhost) MCP services
 
 This is the recommended default. TLS + Bearer is layered defense — neither alone is sufficient; both together raise the cost of attack significantly.
 
-### Option B: Tailscale-only, no public exposure
+### Option B: no domain, SSH tunnel, no public exposure
 
 ```
-your devices on tailnet ---> 100.x.y.z:8767/8/6 MCP services (Tailscale IP only)
+your computer ---> ssh tunnel ---> 127.0.0.1:8765 Caddy ---> :8767/8/6 (localhost) MCP services
 ```
 
-- No port 80/443 exposed publicly.
-- MCP services bind the Tailscale interface IP (e.g. `MCP_HOST=100.x.y.z`), not `0.0.0.0`.
-- UFW default deny incoming, allow only from `100.0.0.0/8`.
-- Bearer auth still required — Tailscale auth ≠ MCP auth, they layer.
+- Leave `DOMAIN` empty: `install.sh` binds the gateway to `127.0.0.1` only.
+- No port 80/443 exposed publicly; SSH is the only way in. The installer removes the welcome page the Caddy package serves on port 80; a `/etc/caddy/Caddyfile` you have edited is left as it is, with whatever it publishes.
+- On your computer: `ssh -N -L 8765:127.0.0.1:8765 <user>@<server>` (the server address may be its Tailscale one).
+- Bearer auth still required — SSH access and MCP auth layer.
 
-Tailscale-only is appropriate when (a) you do not have a domain or do not want public TLS, (b) you accept that any agent must be on the tailnet to reach the brain, (c) you trust Tailscale's coordination server in your threat model.
+This is appropriate when (a) you do not have a domain or do not want public TLS, and (b) every machine that runs an agent can open an SSH connection to the server.
 
 ### What NOT to do
 
@@ -149,7 +181,7 @@ The bot token from BotFather is a shared secret. Anyone with the token can imper
 
 **Treat the bot token like a password:**
 
-- Stored only in `${INBOX_AGENT_HOME}/.env`, mode 600.
+- Stored in `${INBOX_AGENT_HOME}/secrets/telegram-bot-token`, mode 600.
 - Never logged. The compile and digest scripts do not echo it.
 - Never committed.
 
@@ -158,7 +190,7 @@ The `TELEGRAM_USER_ID` (your numeric ID) is not secret — anyone who has ever D
 If you suspect the bot token leaked:
 
 1. Revoke it: `/revoke` in `@BotFather`, then `/newbot` or `/token` for a new one.
-2. Update `${INBOX_AGENT_HOME}/.env` with the new token.
+2. Write the new token into `${INBOX_AGENT_HOME}/secrets/telegram-bot-token`.
 3. Restart the bot (whatever process / launchd / systemd unit you use).
 
 ---

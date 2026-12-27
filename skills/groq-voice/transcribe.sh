@@ -27,10 +27,11 @@ else
   exit 1
 fi
 
-RESPONSE=$(curl -s -w "\n%{http_code}" \
+# The key goes through stdin: process arguments are visible to every user.
+RESPONSE=$(printf 'Authorization: Bearer %s\n' "$GROQ_KEY" | curl -s -w "\n%{http_code}" \
   --max-time 30 \
   "https://api.groq.com/openai/v1/audio/transcriptions" \
-  -H "Authorization: Bearer $GROQ_KEY" \
+  -H @- \
   -F "file=@$FILE_PATH" \
   -F "model=whisper-large-v3-turbo" \
   -F "response_format=text")

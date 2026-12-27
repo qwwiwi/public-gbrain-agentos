@@ -5,12 +5,12 @@ Task MCP provides a kanban-style task board and agent registry over MCP (Streama
 ## Quick start
 
 ```bash
-# 1. Run migration (requires 001-004 applied first)
-psql -U gbrain -d gbrain -f migrations/005_tasks.sql
-psql -U gbrain -d gbrain -f migrations/006_agents.sql
+# 1. Run migrations (install.sh has already done this; safe to repeat)
+sudo bash /opt/gbrain/scripts/migrate.sh
 
 # 2. Install systemd unit
-scripts/install-vps.sh   # or manually:
+# scripts/install.sh has already installed it: then only run the last line.
+# Without the installer:
 cp systemd/task-mcp.service.template /etc/systemd/system/gbrain-task-mcp.service
 # Replace {{SERVICE_USER}}, {{INSTALL_DIR}}, {{ETC_DIR}} in the unit file
 systemctl daemon-reload
@@ -41,7 +41,7 @@ Task write operations (create, update, start, review, done, block, reopen) requi
 
 ```bash
 # Add task write scope to an existing agent token
-psql -U gbrain -d gbrain -c "
+sudo -u gbrain psql -d gbrain -c "
   UPDATE agent_tokens
   SET can_write_scopes = array_append(can_write_scopes, '10-tasks')
   WHERE agent = 'my-agent'
@@ -49,7 +49,7 @@ psql -U gbrain -d gbrain -c "
 "
 ```
 
-Read operations (task_get, task_list, task_history, agent_status, agent_list) work for any authenticated agent.
+Read operations (task_get, task_list, task_history, agent_status, agent_list) need `10-tasks` in `can_read_scopes`, or a token that writes (a vault folder, `10-tasks` or `*` in `can_write_scopes`). A recall-only token is refused; how to give it the right: [security.md](security.md#messages-between-agents-and-the-task-board).
 
 ## MCP client config
 

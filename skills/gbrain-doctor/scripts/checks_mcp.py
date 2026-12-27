@@ -604,9 +604,9 @@ def _parse_unauth_body(body: str) -> Any:
 def _c007_auth_denied(ctx) -> CheckResult:
     """C007: tool *execution* must require auth (tools/call), not just tools/list.
 
-    Live gbrain enforces auth only at ``tools/call`` — an unauthenticated
-    ``tools/list`` returns 200 with the tool schema. That schema exposure is a
-    server doctrine choice, not a true bypass, so it is downgraded to WARN.
+    gbrain refuses both without a token. A server that still answers an
+    unauthenticated ``tools/list`` with the tool schema exposes no execution,
+    so that alone is a WARN.
     The real auth boundary is tested by an unauthenticated ``tools/call``:
 
         * unauth ``tools/call`` returns a genuine result  -> FAIL (real bypass)
@@ -697,9 +697,8 @@ def _c007_auth_denied(ctx) -> CheckResult:
                 f"auth-enforced (tools/call HTTP {call_status})"
             ),
             remediation=(
-                "Server doctrine: tools/list is public, tools/call is "
-                "auth-enforced. Add auth to tools/list if schema exposure is "
-                "unacceptable."
+                "Update the server and restart its services: gbrain refuses "
+                "tools/list without a token."
             ),
         )
 

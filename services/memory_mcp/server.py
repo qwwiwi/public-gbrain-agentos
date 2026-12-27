@@ -20,7 +20,7 @@ from fastmcp import FastMCP
 # Ensure parent package is importable when running as module
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from services.shared.asgi_auth import HermesAwareAuthMiddleware
+from services.shared.asgi_auth import HermesAwareAuthMiddleware, ingress_verifier
 from services.shared.config import Config
 from services.shared.db import close_pool, get_pool
 
@@ -39,7 +39,7 @@ DEFAULT_PORT = 8767
 async def lifespan(server: FastMCP) -> AsyncIterator[dict[str, object]]:
     """Manage asyncpg pool lifecycle."""
     config = Config(
-        mcp_port=int(os.environ.get("MCP_PORT", str(DEFAULT_PORT))),
+        mcp_port=int(os.environ.get("MCP_PORT") or DEFAULT_PORT),
     )
     pool = await get_pool(config)
     logger.info(
@@ -55,7 +55,7 @@ async def lifespan(server: FastMCP) -> AsyncIterator[dict[str, object]]:
 
 
 config = Config(
-    mcp_port=int(os.environ.get("MCP_PORT", str(DEFAULT_PORT))),
+    mcp_port=int(os.environ.get("MCP_PORT") or DEFAULT_PORT),
 )
 
 mcp = FastMCP(
@@ -84,13 +84,13 @@ class AuthCaptureMiddleware(HermesAwareAuthMiddleware):
     """
 
     def __init__(self, app):
-        super().__init__(app, _REQUEST_AUTH)
+        super().__init__(app, _REQUEST_AUTH, ingress_verifier(_get_pool))
 
 
 def main() -> None:
     """Entry point for memory-mcp server."""
     import uvicorn
-    port = int(os.environ.get("MCP_PORT", str(DEFAULT_PORT)))
+    port = int(os.environ.get("MCP_PORT") or DEFAULT_PORT)
     host = os.environ.get("MCP_HOST", "0.0.0.0")
     logger.info("Starting memory-mcp on %s:%d (with auth middleware)", host, port)
     app = mcp.http_app(transport="streamable-http")

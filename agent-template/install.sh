@@ -146,7 +146,7 @@ GITHUB_USERNAME="${GITHUB_USERNAME:-your-username}"
 
 echo ""
 echo "--- gbrain MCP server ---"
-ask "MCP host URL (e.g. https://mcp.example.com or http://<vps-ip>:8767)"
+ask "MCP host URL (e.g. https://mcp.example.com; without a domain http://127.0.0.1:8765 via SSH tunnel)"
 read -r MCP_HOST
 MCP_HOST="${MCP_HOST:-https://mcp.example.com}"
 MCP_HOST="${MCP_HOST%/}"  # strip trailing slash
@@ -223,7 +223,13 @@ fill_template() {
         return
     fi
 
-    cp "$src" "$dst"
+    # A file that gets the token is private from the moment it exists.
+    if grep -q '\${AGENT_BEARER}' "$src"; then
+        ( umask 077; cp "$src" "$dst" )
+        chmod 600 "$dst"
+    else
+        cp "$src" "$dst"
+    fi
 
     # {{VAR}} placeholders
     sed_i "s|{{AGENT_NAME}}|${AGENT_NAME}|g" "$dst"
@@ -245,7 +251,8 @@ fill_template() {
 
     # ${VAR} placeholders (for .mcp.json template and tools.md, settings.json)
     sed_i "s|\${MCP_HOST}|${MCP_HOST}|g" "$dst"
-    sed_i "s|\${AGENT_BEARER}|${AGENT_BEARER}|g" "$dst"
+    # The token reaches sed in a script file, not as an argument.
+    sed_i -f <(printf 's|\\${AGENT_BEARER}|%s|g\n' "$AGENT_BEARER") "$dst"
 
     # Sweep any unsubstituted {{TODO}} placeholders
     sed_i 's|{{[A-Z_0-9]*}}|TODO: fill in|g' "$dst"
@@ -310,6 +317,8 @@ done
 
 AGENT_RC="${WORKSPACE}/agent.env"
 if [ ! -f "$AGENT_RC" ]; then
+    ( umask 077; : > "$AGENT_RC" )
+    chmod 600 "$AGENT_RC"
     cat > "$AGENT_RC" <<RC
 # ${AGENT_NAME} runtime env
 # Source this before launching Claude Code:  source ${AGENT_RC}
@@ -320,7 +329,6 @@ export AGENT_BEARER="${AGENT_BEARER}"
 export AGENT_SCOPES="${AGENT_SCOPES}"
 export SUMMARY_LANGUAGE="${LANGUAGE}"
 RC
-    chmod 600 "$AGENT_RC"
     log "Created: ${AGENT_RC} (chmod 600)"
 fi
 
@@ -431,7 +439,7 @@ echo "       - ${WORKSPACE}/tools/TOOLS.md (servers, services)"
 echo ""
 echo "    2. Verify gbrain connectivity:"
 echo "       source ${AGENT_RC}"
-echo "       curl -sS -H \"Authorization: Bearer \${AGENT_BEARER}\" \\"
+echo "       printf 'Authorization: Bearer %s\\n' \"\$AGENT_BEARER\" | curl -sS -H @- \\"
 echo "            -H \"Accept: application/json, text/event-stream\" \\"
 echo "            -H \"Content-Type: application/json\" \\"
 echo "            -X POST \"\${MCP_HOST}/recall/mcp\" \\"

@@ -76,8 +76,9 @@ PY
 )
 
 # 3) POST to gbrain recall MCP
-RESPONSE=$(curl -sS -m 15 -X POST "${MCP_HOST%/}/recall/mcp" \
-    -H "Authorization: Bearer ${AGENT_BEARER}" \
+RESPONSE=$(printf 'Authorization: Bearer %s\n' "$AGENT_BEARER" \
+    | curl -sS -m 15 -X POST "${MCP_HOST%/}/recall/mcp" \
+    -H @- \
     -H "Content-Type: application/json" \
     -H "Accept: application/json, text/event-stream" \
     --data "$PAYLOAD" 2>>"$LOG") || {

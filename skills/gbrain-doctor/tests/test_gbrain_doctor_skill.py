@@ -54,6 +54,12 @@ from gbrain_doctor import (  # noqa: E402
     main,
 )
 
+# The CLI itself refuses to run below 3.12 (the skill's contract); the rest of
+# this file works on the 3.11 that the server installer uses.
+needs_cli_python = pytest.mark.skipif(
+    sys.version_info < (3, 12), reason="gbrain-doctor CLI requires Python 3.12+"
+)
+
 
 # The toxic regex the doctor promises nothing leaks past. Used as an
 # independent oracle so the test does not just re-import redact's own regex.
@@ -493,6 +499,7 @@ class TestGroupParser:
         assert ei.value.code == 2
 
 
+@needs_cli_python
 class TestCliExitCodes:
     """Drive ``main`` with fake check modules to control fail/pass verdicts.
 
@@ -991,6 +998,7 @@ class TestMcpArgValidationDetection:
 # ---------------------------------------------------------------------------
 
 
+@needs_cli_python
 class TestProbeScopeCli:
     def test_probe_scope_lands_on_context(self, monkeypatch):
         captured = {}

@@ -23,14 +23,20 @@ log() { echo "$(date -u +%FT%TZ) $*" >> "$LOG"; }
 
 TG_TOKEN=$(cat "$TG_BOT_TOKEN_FILE")
 
+# tg_send CURL-ARGS: the address holds the bot token, so it goes through stdin
+# (process arguments are visible to every user).
+tg_send() {
+    printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TG_TOKEN" \
+        | curl -sS -X POST -K - "$@" >> "$LOG" 2>&1
+}
+
 # Files modified in last 26h
 RECENT=$(find "$COMPILED_DIR" -type f -name "*.md" -newermt "26 hours ago" 2>/dev/null || true)
 if [ -z "$RECENT" ]; then
     log "no new items — sending heartbeat digest"
     HEARTBEAT="No items in last 26h. Inbox-agent is alive."
-    curl -sS -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
-        -d "chat_id=${PRINCE_CHAT_ID}" \
-        --data-urlencode "text=${HEARTBEAT}" >> "$LOG" 2>&1
+    tg_send -d "chat_id=${PRINCE_CHAT_ID}" \
+        --data-urlencode "text=${HEARTBEAT}"
     exit 0
 fi
 
@@ -80,10 +86,9 @@ fi
 # characters, not bytes — avoids cutting UTF-8 mid-codepoint.
 DIGEST_TRIMMED=$(printf '%s' "$DIGEST" | python3 -c "import sys; print(sys.stdin.read()[:3900])")
 
-curl -sS -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
-    -d "chat_id=${PRINCE_CHAT_ID}" \
+tg_send -d "chat_id=${PRINCE_CHAT_ID}" \
     -d "parse_mode=HTML" \
-    --data-urlencode "text=${DIGEST_TRIMMED}" >> "$LOG" 2>&1
+    --data-urlencode "text=${DIGEST_TRIMMED}"
 
 log "digest sent (items=$COUNT)"
 exit 0

@@ -64,13 +64,16 @@ def test_parse_tool_set_rejects_unknown() -> None:
 # should_register_tool policy
 # ---------------------------------------------------------------------------
 def test_memory_core_tools_policy() -> None:
-    """Core mode allows exactly the four operational memory tools."""
+    """Core mode allows exactly the five operational memory tools."""
     core_memory = {
         "create_decision_note",
         "create_handoff",
         "append_daily_log",
         "supersede_decision",
+        # The inbox bot writes every forward through this one.
+        "create_external_note",
     }
+    assert CORE_TOOLS_BY_SERVER["memory_mcp"] == core_memory
     for name in core_memory:
         assert should_register_tool("memory_mcp", name, "core") is True
 
@@ -78,7 +81,6 @@ def test_memory_core_tools_policy() -> None:
     for name in [
         "create_runbook_note",
         "create_error_pattern_note",
-        "create_external_note",
         "update_index",
         "update_document",
         "slot_list",
@@ -156,11 +158,12 @@ def test_valid_tool_sets_constant() -> None:
 
 
 def test_core_tools_by_server_constant_shape() -> None:
-    """CORE_TOOLS_BY_SERVER must declare keys for all three servers."""
+    """CORE_TOOLS_BY_SERVER must declare keys for all four servers."""
     assert set(CORE_TOOLS_BY_SERVER.keys()) == {
         "memory_mcp",
         "recall_mcp",
         "swarm_mcp",
+        "task_mcp",
     }
 
 

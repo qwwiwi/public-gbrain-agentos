@@ -6,6 +6,7 @@ __pycache__/
 .env
 .env.local
 secrets/
+.sanitize-private
 *.token
 *.session
 *.key

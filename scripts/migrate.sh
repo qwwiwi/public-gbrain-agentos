@@ -15,7 +15,9 @@ die() { printf '[migrate ERROR] %s\n' "$*" >&2; exit 1; }
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
-if [ -f "$REPO_ROOT/.env" ]; then
+# A caller that names the database (install.sh, as root) needs nothing from .env,
+# and that file is not executed then: its owner is the service user.
+if [ -z "${PG_DATABASE:-}" ] && [ -f "$REPO_ROOT/.env" ]; then
   set -a
   # shellcheck disable=SC1091
   . "$REPO_ROOT/.env"

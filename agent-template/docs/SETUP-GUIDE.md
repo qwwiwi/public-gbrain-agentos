@@ -26,7 +26,7 @@ shared brain on each session start.
 - macOS or Linux with bash, `jq`, `python3`, `curl`, `git`
 - Claude Code CLI: `npm install -g @anthropic-ai/claude-code`
 - gbrain server already deployed and reachable. You need:
-  - `MCP_HOST` URL (e.g. `https://mcp.example.com` or `http://<vps-ip>:8767`)
+  - `MCP_HOST` URL (e.g. `https://mcp.example.com`, or `http://127.0.0.1:8765` through an SSH tunnel)
   - Agent bearer token issued by
     [`../scripts/issue-agent-token.py`](../scripts/issue-agent-token.py) on the
     gbrain VPS
@@ -50,7 +50,7 @@ on the server with matching scopes:
 
 ```bash
 # on the gbrain VPS
-python3 /opt/gbrain/scripts/issue-agent-token.py \
+sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-agent-token.py \
     --agent <agent-id> \
     --scopes 30-decisions,50-external,70-runbooks,90-inbox
 ```
@@ -93,7 +93,7 @@ created globally on first run.
 ```bash
 source ~/.claude-lab/<agent-id>/.claude/agent.env
 
-curl -sS -H "Authorization: Bearer ${AGENT_BEARER}" \
+printf 'Authorization: Bearer %s\n' "$AGENT_BEARER" | curl -sS -H @- \
      -H "Accept: application/json, text/event-stream" \
      -H "Content-Type: application/json" \
      -X POST "${MCP_HOST}/recall/mcp" \

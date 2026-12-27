@@ -83,8 +83,8 @@ are indicative — embedding pricing has been falling roughly 30% per year, so
 re-check before committing.
 
 ```bash
-pip install fastembed
-python -c "from fastembed import TextEmbedding; \
+python3 -m venv /tmp/fastembed-try && /tmp/fastembed-try/bin/pip install fastembed
+/tmp/fastembed-try/bin/python -c "from fastembed import TextEmbedding; \
   m = TextEmbedding('BAAI/bge-small-en-v1.5'); \
   print(next(m.embed(['hello world']))[:5])"
 ```

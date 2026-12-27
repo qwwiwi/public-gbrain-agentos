@@ -39,7 +39,7 @@ def _env_float(name: str, default: str, min_value: float = 0.0) -> float:
     Raises:
         RuntimeError: If the value is not a float or is below ``min_value``.
     """
-    raw = os.environ.get(name, default)
+    raw = os.environ.get(name) or default
     try:
         value = float(raw)
     except (TypeError, ValueError) as exc:
@@ -112,7 +112,7 @@ def _env_bool(name: str, default: str) -> bool:
     Raises:
         RuntimeError: If the value cannot be parsed as a boolean.
     """
-    raw = os.environ.get(name, default)
+    raw = os.environ.get(name) or default
     if raw is None:
         raise RuntimeError(f"{name} default must be a string, got None")
     norm = raw.strip().lower()
@@ -145,7 +145,7 @@ def _env_int(
     Raises:
         RuntimeError: If the value is not an int or is out of range.
     """
-    raw = os.environ.get(name, default)
+    raw = os.environ.get(name) or default
     try:
         value = int(raw)
     except (TypeError, ValueError) as exc:
@@ -171,7 +171,7 @@ class Config:
         default_factory=lambda: os.environ.get("PG_HOST", "/var/run/postgresql")
     )
     pg_port: int = field(
-        default_factory=lambda: int(os.environ.get("PG_PORT", "5432"))
+        default_factory=lambda: int(os.environ.get("PG_PORT") or "5432")
     )
     pg_database: str = field(
         default_factory=lambda: os.environ.get("PG_DATABASE", "gbrain")

@@ -4,8 +4,8 @@ If you want to deploy this without handing `AGENT.md` to a Claude Code agent, fo
 
 The steps assume:
 
-- A fresh Ubuntu 22.04 LTS VPS with SSH access and sudo.
-- A local Mac / Linux / WSL workstation with Python 3.11+, `crontab`, and the `claude` CLI installed.
+- A fresh Ubuntu 22.04 or 24.04 LTS VPS (a rented server) with SSH access and sudo.
+- A local Mac / Linux / WSL workstation with Python 3.11+, `crontab`, and the `claude` CLI installed. On Ubuntu and WSL `scripts/install-local.sh` also needs the venv package (`python3.12-venv` on Ubuntu 24.04): `sudo apt install python3-venv`.
 - This repo cloned locally at `~/public-gbrain-agentos/` (or wherever).
 
 Estimated time: 30–45 minutes including waiting for `apt`.
@@ -21,25 +21,37 @@ bash scripts/sanitize-check.sh
 
 If sanitize-check exits 0, the repo is clean. If not, re-clone and try again. Do not edit by hand to make it pass.
 
+It looks for keys and tokens, private network addresses and home directory paths. The line `private list NOT checked` is normal for your own install: it concerns people who publish changes and keep a list of their own server names in `.sanitize-private`.
+
 Confirm you can SSH to the VPS:
 
 ```bash
 ssh <USER>@<VPS_IP> "uname -a && lsb_release -a"
 ```
 
-You should see `Ubuntu 22.04`. Anything else — stop. Provision a fresh 22.04 VPS first.
+You should see `Ubuntu 22.04` or `Ubuntu 24.04`. Anything else — stop: the installer refuses other systems.
 
 ---
 
 ## Step 1: push the repo to the VPS
 
-From your local machine:
+`rsync` has to be on the server as well, and a clean Ubuntu image may not have it. Install it first (as `root`, leave out `sudo`):
 
 ```bash
-rsync -avz --delete \
+ssh <USER>@<VPS_IP> "sudo apt-get update && sudo apt-get install -y rsync"
+```
+
+Then, from your local machine:
+
+```bash
+rsync -avz \
   --exclude '.git' \
   --exclude '.venv' \
   --exclude '__pycache__' \
+  --exclude '/vault/' \
+  --exclude '/secrets/' \
+  --exclude '/.env' \
+  --exclude '/.sanitize-private' \
   ~/public-gbrain-agentos/ <USER>@<VPS_IP>:/opt/gbrain/
 ```
 
@@ -63,48 +75,34 @@ cd /opt/gbrain
 sudo bash scripts/install.sh
 ```
 
-The script is idempotent and takes 10–15 minutes. Watch the output. It will:
+Most of the time goes into downloads (the search model alone is about 2 GB). Running it again is safe, and it is how you finish an installation that stopped half-way. It will:
 
-1. `apt update` and install `python3.11` (from the deadsnakes PPA), `postgresql-16`, `postgresql-16-pgvector`, `caddy`.
-2. Create system user `gbrain` and group `gbrain`.
-3. Create Postgres role `gbrain` with a generated password.
-4. Create Postgres database `gbrain` owned by `gbrain`.
-5. Enable the `vector` extension.
-6. Run all SQL files in `migrations/` in order.
-7. Create `${VAULT_ROOT}` (default `/opt/gbrain/vault/`) and seed from `vault-template/`.
-8. Create a Python virtualenv at `/opt/gbrain/.venv/` and `pip install -r requirements.txt`.
-9. Install systemd unit files from `systemd/*.service.template` into `/etc/systemd/system/`, substituting `${INSTALL_DIR}` etc.
-10. `systemctl daemon-reload && systemctl enable --now gbrain-memory-mcp gbrain-recall-mcp gbrain-swarm-mcp gbrain-ingest-worker`.
-11. If you passed a domain via `--domain mcp.example.com`, install `caddy/Caddyfile.template` to `/etc/caddy/Caddyfile`, substitute the domain, `systemctl reload caddy`.
-12. Generate an initial **admin agent token**. **This is printed once.** Capture it now.
+1. Install `python3.11`, `postgresql-16` with `pgvector`, and `caddy` (the web server in front of the services).
+2. Create the system user `gbrain`, the database and its password.
+3. Run the database migrations.
+4. Create an empty vault at `/opt/gbrain/vault/`. Folders appear as notes are written; `vault-template/README.md` explains what each is for.
+5. Create a Python virtualenv at `/opt/gbrain/.venv/` and install the requirements.
+6. Write the first **admin token** to `/opt/gbrain/secrets/admin.token`. It is not printed; read it with `sudo cat /opt/gbrain/secrets/admin.token`.
+7. Download the search model.
+8. Install the systemd units (background services that start with the server) and configure Caddy.
+9. Start five services: `gbrain-memory-mcp`, `gbrain-recall-mcp`, `gbrain-swarm-mcp`, `gbrain-swarm-worker`, `gbrain-ingest-worker`. On a repeat run they are restarted.
+10. Check that all five stay up and answer, including one real search.
 
-Expected last lines of output:
+HTTPS on your own domain: put `DOMAIN=mcp.example.com` and `ACME_EMAIL=you@example.com` into `/opt/gbrain/.env` before running the installer (see Step 6). Without them the services answer on the server itself only.
 
-```
-==== INSTALL COMPLETE ====
-Admin agent token (save this, you will not see it again):
-  <64-char-hex>
-
-Services running:
-  gbrain-memory-mcp     active
-  gbrain-recall-mcp     active
-  gbrain-swarm-mcp      active
-  gbrain-ingest-worker  active
-
-Next: run scripts/smoke-test.sh to verify auth and tools.
-```
-
-If the script exits with anything other than that — stop and read `docs/troubleshooting.md`.
+The installation is complete only if the output ends with `gbrain install complete.` followed by `Next steps`. If it ends with `NOT installed:`, the message says what failed, which log to read and which command to run again.
 
 ---
 
 ## Step 3: verify services are healthy
 
+The installer has checked this already. To look again later:
+
 ```bash
-systemctl status gbrain-memory-mcp gbrain-recall-mcp gbrain-swarm-mcp gbrain-ingest-worker --no-pager
+systemctl status gbrain-memory-mcp gbrain-recall-mcp gbrain-swarm-mcp gbrain-swarm-worker gbrain-ingest-worker --no-pager
 ```
 
-All four must say `active (running)`. If any says `failed`:
+All five must say `active (running)`. If any says `failed`:
 
 ```bash
 journalctl -u <service-name> -n 100 --no-pager
@@ -113,34 +111,23 @@ journalctl -u <service-name> -n 100 --no-pager
 The most common causes:
 
 - **Postgres not ready when service started** — `systemctl restart <service>` once Postgres is up.
-- **Port already in use** — another service grabbed 8766/7/8. Find it: `ss -tlnp | grep 876`. Kill or reconfigure.
-- **Permission denied on vault** — the `gbrain` user must own `${VAULT_ROOT}`. `chown -R gbrain:gbrain /opt/gbrain/vault`.
+- **Port already in use** — another service grabbed 8766/7/8. Find it: `ss -tlnp | grep 876`.
+- **Permission denied on vault** — the `gbrain` user must own the vault: `sudo chown -R gbrain:gbrain /opt/gbrain/vault`.
 
 ---
 
 ## Step 4: run smoke test
 
-Still on the VPS:
+The installer runs it as its last step. To run it again, on the VPS:
 
 ```bash
 cd /opt/gbrain
-bash scripts/smoke-test.sh
+sudo bash scripts/smoke-test.sh
 ```
 
-This should print:
+`sudo` is needed to read the admin token. A pass ends with `all 3 services healthy` (memory, recall, swarm); for recall it also prints `recall search OK`.
 
-```
-[1/5] GET / on memory_mcp        ... 200 ok
-[2/5] GET / on recall_mcp        ... 200 ok
-[3/5] GET / on swarm_mcp         ... 200 ok
-[4/5] tools/list with admin token... 9 tools
-[5/5] auth roundtrip             ... ok
-SMOKE TEST PASSED
-```
-
-If step 4 returns 401, the admin token in `ADMIN_AGENT_TOKEN` (or wherever the script reads it) does not match the sha256 stored. Re-run the issue-token flow.
-
-If step 5 fails, the AuthCaptureMiddleware is not loaded. Verify `services/memory_mcp/server.py` and `services/recall_mcp/server.py` both wrap `mcp.http_app()` in `AuthCaptureMiddleware` and use `uvicorn.run(...)`.
+A line with `http=401` means the token in `/opt/gbrain/secrets/admin.token` no longer works: remove that file and run the installer again. Any other `[smoke FAIL]` line names the service: read its log with `journalctl -u gbrain-<name>-mcp -n 100`.
 
 ---
 
@@ -155,11 +142,11 @@ On the VPS:
 
 ```bash
 cd /opt/gbrain
-sudo -u gbrain python scripts/issue-agent-token.py \
+sudo -u gbrain /opt/gbrain/.venv/bin/python scripts/issue-agent-token.py \
   --agent coordinator-agent \
   --scopes '20-daily,30-decisions,50-external,50-knowledge,70-runbooks,80-error-patterns,90-inbox'
 
-sudo -u gbrain python scripts/issue-agent-token.py \
+sudo -u gbrain /opt/gbrain/.venv/bin/python scripts/issue-agent-token.py \
   --agent inbox-agent \
   --scopes '30-decisions,50-external,50-knowledge,90-inbox'
 ```
@@ -172,9 +159,9 @@ To add more agents later (e.g. `coder-agent`, `reviewer-agent`, a research bot),
 
 ## Step 6: TLS via Caddy (optional but recommended)
 
-If you have a domain (e.g. `mcp.example.com`) with an A record pointing at `<VPS_IP>`, Caddy will issue a Let's Encrypt cert automatically.
+If you have a domain (e.g. `mcp.example.com`) with an A record pointing at `<VPS_IP>`, Caddy will issue a Let's Encrypt cert automatically. To add the domain after the first install, put `DOMAIN` and `ACME_EMAIL` into `/opt/gbrain/.env` and run the installer again.
 
-Edit `/etc/caddy/Caddyfile` if `install.sh` did not substitute correctly:
+`install.sh` writes this to `/etc/caddy/Caddyfile.d/gbrain.caddy`; with your domain it looks like this:
 
 ```
 mcp.example.com {
@@ -192,6 +179,12 @@ mcp.example.com {
     }
     handle_path /swarm/* {
         reverse_proxy 127.0.0.1:8766 {
+            flush_interval -1
+            header_up Host {upstream_hostport}
+        }
+    }
+    handle_path /task/* {
+        reverse_proxy 127.0.0.1:8769 {
             flush_interval -1
             header_up Host {upstream_hostport}
         }
@@ -224,10 +217,20 @@ You should see Caddy obtain a cert (look for `certificate obtained successfully`
 Test from outside:
 
 ```bash
-curl -sS https://mcp.example.com/recall/
+curl -sS https://mcp.example.com/
 ```
 
-Should return the recall service banner.
+Should print `gbrain MCP gateway`.
+
+If you set up a domain earlier and later run the installer with `DOMAIN` empty, the domain stays as it is: the installer does not switch a working public address back to local-only.
+
+**Without a domain** skip the DNS and certificate part: with `DOMAIN` empty, `install.sh` serves the same paths on `127.0.0.1:8765` of the server. On your computer keep this running while agents work:
+
+```bash
+ssh -N -L 8765:127.0.0.1:8765 <USER>@<VPS_IP>
+```
+
+and use `http://127.0.0.1:8765` wherever this guide says `https://mcp.example.com`.
 
 ---
 
@@ -245,10 +248,19 @@ The script:
 - creates `${INBOX_AGENT_HOME}` (default `~/.claude-lab/inbox-agent`)
 - copies `inbox-agent/` skeleton in
 - renders `.mcp.json` from `inbox-agent/config/.mcp.json.template`, substituting your VPS URL and the inbox-agent token
-- writes `.env` with the values you provided, `chmod 600`
-- pings the recall endpoint with the token to verify reachability
+- saves your numeric Telegram id to `.env` and the bot token to `secrets/telegram-bot-token`, readable by you only (mode 600)
+- creates the bot's Python environment in `${INBOX_AGENT_HOME}/.venv` and installs its packages
 
-If reachability fails — fix that before continuing. The local box must be able to reach the brain over HTTPS (or Tailscale, or SSH tunnel).
+It does not check that the server answers. Check it yourself with the inbox-agent token:
+
+```bash
+read -r -s -p "Token: " TOKEN; echo
+printf 'Authorization: Bearer %s\n' "$TOKEN" | curl -sS -o /dev/null -w '%{http_code}\n' \
+  -H @- -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' <BRAIN_URL>/recall/mcp
+```
+
+`<BRAIN_URL>` is `https://<DOMAIN>`, or `http://127.0.0.1:8765` without a domain (with the SSH tunnel open). `200` means the server is reachable and the token works, `401` – wrong token, no answer – firewall, DNS or tunnel.
 
 ---
 
@@ -263,55 +275,52 @@ If you do not already have a bot:
 5. Copy the token BotFather returns. Format: `123456:ABCdef...`.
 6. `/setprivacy` → choose your bot → `Enable`. Privacy ON means the bot only sees DMs and replies — recommended.
 
-Write the token into `${INBOX_AGENT_HOME}/.env` AND the digest token file expected by `daily-digest.sh`:
+The installer asks for the token. If you skipped it then, save it now (mode 600 from the start):
 
 ```bash
-echo 'TELEGRAM_BOT_TOKEN=123456:ABCdef...' >> ${INBOX_AGENT_HOME}/.env
-chmod 600 ${INBOX_AGENT_HOME}/.env
-
-mkdir -p ${INBOX_AGENT_HOME}/secrets/telegram
-echo '123456:ABCdef...' > ${INBOX_AGENT_HOME}/secrets/telegram-bot-token
-chmod 600 ${INBOX_AGENT_HOME}/secrets/telegram-bot-token
+export INBOX_AGENT_HOME="$HOME/.claude-lab/inbox-agent"
+read -r -s -p "Bot token: " BOT_TOKEN; echo
+( umask 077; printf '%s\n' "$BOT_TOKEN" > "$INBOX_AGENT_HOME/secrets/telegram-bot-token" )
 ```
 
-Get your own Telegram user_id (the bot ignores everyone else). Easiest way: message `@userinfobot`, it replies with your id. Write it to `.env`:
+The bot answers only you. The installer asks for your numeric Telegram id (message `@userinfobot`, it replies with it) and saves it as `PRINCE_CHAT_ID` in `${INBOX_AGENT_HOME}/.env`. To change or add it later, edit that line, or run `bash scripts/install-local.sh` again.
+
+`bot.py` reads `PRINCE_CHAT_ID` from that file — only messages from this user reach the hook, and without it the bot does not start.
+
+Now start the bot daemon (step 7 installed its packages):
 
 ```bash
-echo 'PRINCE_CHAT_ID=<your-user-id>' >> ${INBOX_AGENT_HOME}/.env
-```
-
-`bot.py` reads `PRINCE_CHAT_ID` for the allowlist — only messages from that user reach the hook.
-
-Now start the bot daemon:
-
-```bash
-${INBOX_AGENT_HOME}/.venv/bin/pip install -r ${INBOX_AGENT_HOME}/requirements.txt
-nohup ${INBOX_AGENT_HOME}/.venv/bin/python ${INBOX_AGENT_HOME}/bot.py \
-  >> ${INBOX_AGENT_HOME}/logs/bot.log 2>&1 &
+export INBOX_AGENT_HOME="$HOME/.claude-lab/inbox-agent"
+nohup "$INBOX_AGENT_HOME/.venv/bin/python" "$INBOX_AGENT_HOME/bot.py" \
+  >> "$INBOX_AGENT_HOME/logs/bot.log" 2>&1 &
 ```
 
 For long-running setups, wire `bot.py` into systemd or launchd instead of `nohup`. Verify:
 
 ```bash
-curl -sS "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getMe" | jq .
-tail -20 ${INBOX_AGENT_HOME}/logs/bot.log   # expect "Application started"
+printf 'url = "https://api.telegram.org/bot%s/getMe"\n' "$(cat "$INBOX_AGENT_HOME/secrets/telegram-bot-token")" | curl -sS -K - | jq .
+tail -20 "$INBOX_AGENT_HOME/logs/bot.log"
 ```
+
+The first prints `ok: true` with the bot's username (the token is passed on stdin, so it does not show in the process list). `bot.log` shows `Application started`.
 
 ---
 
 ## Step 9: install crontab
 
+`install-local.sh` (step 7) wrote your Telegram id into its copy of the crontab example and offered to install it. If `crontab -l` already shows `compile.sh` and `daily-digest.sh`, skip this step. If the `daily-digest.sh` line there has no number after `PRINCE_CHAT_ID=` (an older install), run `install-local.sh` again and answer `y`. Otherwise:
+
 ```bash
-(crontab -l 2>/dev/null; cat ${INBOX_AGENT_HOME}/scripts/crontab.example) | crontab -
+CRON="$HOME/.claude-lab/inbox-agent/scripts/crontab.example"
+if grep -q 'YOUR_TG_USER_ID' "$CRON"; then
+  echo "STOP: put your numeric Telegram id in place of the placeholder in $CRON"
+else
+  (crontab -l 2>/dev/null; cat "$CRON") | crontab -
+fi
 crontab -l
 ```
 
-You should see two entries:
-
-```
-*/15 * * * * /bin/bash -lc "$INBOX_AGENT_HOME/scripts/compile.sh >> $INBOX_AGENT_HOME/logs/compile.log 2>&1"
-0 9 * * *    /bin/bash -lc "$INBOX_AGENT_HOME/scripts/daily-digest.sh >> $INBOX_AGENT_HOME/logs/digest.log 2>&1"
-```
+You should see two entries: `compile.sh` every 15 minutes and `daily-digest.sh` at 09:00 UTC.
 
 The compile job processes new raw forwards. The digest job sends yesterday's recap to Telegram.
 
@@ -353,7 +362,7 @@ The script is interactive. It will ask:
 - **agent id** — slug, lowercase, hyphenated (e.g. `coordinator-agent`, `coder-agent`). Becomes the workspace directory name and the `agent` row in `agent_tokens`.
 - **role description** — 1 line. E.g. "main coordinator and brainstorm partner".
 - **owner name** — your name. Goes into `core/USER.md` of the new workspace.
-- **MCP host** — your brain URL. `https://mcp.example.com` if Caddy is up, otherwise `http://<VPS_IP>:8767` for memory plus the matching ports for recall/swarm (the script renders all three).
+- **MCP host** — your brain URL. `https://mcp.example.com` with a domain, otherwise `http://127.0.0.1:8765` with the SSH tunnel from Step 6 open (the script renders all three paths).
 - **agent bearer token** — leave blank for now. You will fill it in step 13.
 - **model** — `claude-sonnet-4.6` for most roles, `claude-opus-4.7` for a coordinator.
 - **install dir** — default `~/.claude-lab/<agent-id>`. Confirm.
@@ -383,7 +392,7 @@ All checks must pass. If any fails, read the install.sh output for which templat
 For each personal agent, on the VPS:
 
 ```bash
-sudo -u gbrain python /opt/gbrain/scripts/issue-agent-token.py \
+sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-agent-token.py \
   --agent <agent-id> \
   --scopes '<comma-separated-scopes>'
 ```
@@ -393,7 +402,7 @@ Default scope sets per role:
 - `coordinator-agent`: `20-daily,30-decisions,50-external,50-knowledge,70-runbooks,80-error-patterns,90-inbox`
 - `coder-agent`: `30-decisions,50-knowledge,70-runbooks,80-error-patterns,90-inbox`
 - `marketer-agent`: `20-daily,50-knowledge,90-inbox`
-- `researcher-agent` (recall-only): `--scopes ''` (empty — recall always works, but no writes)
+- `researcher-agent` (recall-only): `--scopes '' --read-scopes '*'` (no write folders, reads everything)
 
 The script prints the token **once**. Save it to your password manager. **Do not reuse tokens across agents** — each one has its own identity row for audit purposes.
 
@@ -459,8 +468,8 @@ Expected behaviour:
 If recall returns 0 results despite the brain having data:
 
 - Re-check the Bearer in `.mcp.json` — it must be the token issued in step 12, not the placeholder, not the inbox-agent's, not another agent's.
-- Test the brain directly: `curl -sS -H "Authorization: Bearer <token>" https://mcp.example.com/recall/mcp/`. Expect 406 with an MCP error body (live upstream). 401 → wrong token. Connection refused → firewall.
-- Check the token is alive: `psql -U gbrain -d gbrain -c "SELECT agent, can_write_scopes, revoked_at FROM agent_tokens WHERE agent='<agent-id>';"`. `revoked_at` should be `NULL`.
+- Test the brain directly with the command from step 7: `200` – fine, `401` – wrong token, no answer – firewall.
+- Check the token is alive: `sudo -u gbrain psql -d gbrain -c "SELECT agent, can_write_scopes, revoked_at FROM agent_tokens WHERE agent='<agent-id>';"`. `revoked_at` should be `NULL`.
 
 Repeat steps 11–14 for every additional agent the user wants. Each one is independent — a failure in one workspace does not affect the others.
 
@@ -468,21 +477,33 @@ Repeat steps 11–14 for every additional agent the user wants. Each one is inde
 
 ## Ongoing operations
 
-**Adding an agent.** `python scripts/issue-agent-token.py --agent <name> --scopes '...'`. Add the token to that agent's `.mcp.json`.
+**Adding an agent.** `sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-agent-token.py --agent <name> --scopes '...'`. Add the token to that agent's `.mcp.json`.
 
-**Revoking an agent.** `python scripts/issue-agent-token.py --agent <name> --revoke`.
+**Revoking an agent.** `sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-agent-token.py --agent <name> --revoke`.
 
 **Backing up the vault.** The vault is `${VAULT_ROOT}`. `rsync` it to wherever you keep backups, daily. You can ignore Postgres — it is recomputable from markdown.
 
 **Backing up Postgres.** Optional. `pg_dump -U gbrain gbrain > backup.sql` if you want to skip re-embedding on restore.
 
-**Upgrading services.** Pull a newer commit, `rsync` to VPS, run `sudo bash scripts/install.sh` again (idempotent). Services restart automatically.
+**Upgrading services.** Pull a newer commit, `rsync` to VPS, run `sudo bash scripts/install.sh` again (idempotent). It restarts the services itself and checks that they answer.
+
+**Updating the bot on your computer.** `install-local.sh` never overwrites files that are already in `$INBOX_AGENT_HOME`, so your edits stay, and so do the old bot and hook. To update them, from a fresh copy of the repository:
+
+```bash
+export INBOX_AGENT_HOME="$HOME/.claude-lab/inbox-agent"
+for file in bot.py hooks/save-to-raw.sh scripts/compile.sh scripts/daily-digest.sh; do
+  echo "=== $file"
+  diff "$INBOX_AGENT_HOME/$file" "inbox-agent/$file" || true
+done
+```
+
+For each file: if the differences are only new features, copy it (`cp -p "$INBOX_AGENT_HOME/bot.py" "$INBOX_AGENT_HOME/bot.py.bak" && cp inbox-agent/bot.py "$INBOX_AGENT_HOME/bot.py"`). If you edited it yourself, keep your copy and move the new lines into it by hand. Then run `bash scripts/install-local.sh` again (it installs new Python packages) and restart the bot. The new bot does not start without `PRINCE_CHAT_ID` in `$INBOX_AGENT_HOME/.env`.
 
 **Re-embedding the vault** (after model change or vault rebuild). Stop the worker, clear the chunks (and their queue), re-enqueue every document, restart the worker:
 
 ```bash
 sudo systemctl stop gbrain-ingest-worker
-psql -U gbrain -d gbrain <<'SQL'
+sudo -u gbrain psql -d gbrain <<'SQL'
 TRUNCATE chunks;
 TRUNCATE embedding_jobs;
 INSERT INTO embedding_jobs (doc_id, status) SELECT id, 'pending' FROM documents ON CONFLICT DO NOTHING;
@@ -492,6 +513,6 @@ sudo systemctl start gbrain-ingest-worker
 
 The worker re-chunks and re-embeds every document. Takes 1–10 minutes per 10k documents on a 4-vCPU box. `documents.body` is the canonical source — no markdown re-read needed.
 
-**Rotating tokens.** Issue a new token, update the agent's `.mcp.json`, then revoke the old one. Never the reverse — you will lock out the agent.
+**Rotating tokens.** Issue a new token for the same agent and put it into the agent's `.mcp.json`. The old token stops working at once, so there is nothing to revoke afterwards. Steps: `docs/security.md`, "Token issuance and rotation".
 
 **Log rotation.** systemd journal handles VPS logs (`journalctl --vacuum-time=30d` to enforce retention). Local inbox-agent logs grow in `${INBOX_AGENT_HOME}/logs/`. Rotate with `logrotate` or a daily `truncate -s 0`.

@@ -25,6 +25,8 @@ CORE_TOOLS_BY_SERVER: dict[str, frozenset[str]] = {
         "create_handoff",
         "append_daily_log",
         "supersede_decision",
+        # The inbox bot stores every forwarded link or text with this one.
+        "create_external_note",
     }),
     "recall_mcp": frozenset({
         "recall",

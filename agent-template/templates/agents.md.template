@@ -44,7 +44,7 @@ Do NOT assume. Do NOT redirect without operator.
 
 ## gbrain (L4 Shared Semantic Memory)
 
-- MCP host: `${MCP_HOST}` (e.g. `https://mcp.example.com` or `<vps-ip>:8767`)
+- MCP host: `${MCP_HOST}` (e.g. `https://mcp.example.com`, or `http://127.0.0.1:8765` through an SSH tunnel)
 - Bearer token: stored in `.mcp.json` (see `agent-template/templates/mcp.json.template`)
 - Recall: MCP tool `recall` on `${MCP_HOST}/recall/mcp` (JSON-RPC `tools/call`, args `{"query":"<topic>","limit":10}`)
 - Write: MCP tools `create_decision_note`, `create_runbook_note`, `create_error_pattern_note`, `create_external_note` on `${MCP_HOST}/memory/mcp`

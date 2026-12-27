@@ -55,7 +55,7 @@ All three speak MCP over HTTP using FastMCP's `streamable-http` transport. They 
 | `append_daily_log` | `20-daily` | Daily journal entry append |
 | `supersede_decision` | `30-decisions` | Mark an old decision as superseded, link to the new one |
 | `update_document` | (caller's scope) | Patch an existing file by path |
-| `update_index` | `90-inbox` | Rebuild an index page from its children |
+| `update_index` | `90-inbox` | Rebuild the `_index.md` page of a folder from its children |
 
 **Auth contract:** every call requires `Authorization: Bearer <token>`. The token's sha256 is looked up in `agent_tokens`; the `agent` and `can_write_scopes` columns determine identity and what folders the call may write into. Attempting to write outside your scopes returns 403.
 
@@ -157,7 +157,7 @@ agent_tokens (
 
 **Token lifecycle:**
 
-1. `python scripts/issue-agent-token.py --agent coordinator-agent --scopes '30-decisions,50-external,...'` generates a random 32-byte token, stores its sha256 in `agent_tokens`, and prints the raw token to stdout once.
+1. `sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-agent-token.py --agent coordinator-agent --scopes '30-decisions,50-external,90-inbox'` generates a random 32-byte token, stores its sha256 in `agent_tokens`, and prints the raw token to stdout once.
 2. The user stores the raw token in a password manager.
 3. The agent's `.mcp.json` includes `Authorization: Bearer <token>` in every MCP server config.
 4. To revoke, set `revoked_at = now()` on the row; the auth check excludes revoked tokens.
@@ -240,19 +240,19 @@ A separate process (`gbrain-ingest-worker.service`) that consumes the `embedding
 
 **Loop:**
 
-1. Poll `embedding_jobs` where `status = 'pending'` using `FOR UPDATE SKIP LOCKED`.
+1. Poll `embedding_jobs` where `status = 'pending'` using `FOR UPDATE OF ej SKIP LOCKED`: only the job row is locked, so a note can be edited while it is being embedded. If it was edited meanwhile, the job stays pending and runs again with the new text.
 2. For each job, look up the matching `documents` row (`doc_id`).
 3. Parse frontmatter (`agent`, `scope`, `title`, `created_at`) — already stored as `documents.frontmatter` JSONB.
 4. Chunk the body — current implementation splits the body into word-windows (defaults: `WINDOW_SIZE_DEFAULT=500` words, `OVERLAP_DEFAULT=50`). Token-level chunking via FastEmbed's tokenizer is a known follow-up.
 5. Embed each chunk with FastEmbed `multilingual-e5-large` (1024 dims).
 6. Upsert into `chunks` keyed by `(doc_id, position)`; store `chunk_hash` to make re-runs idempotent.
-7. Mark the job `status = 'done'` and sleep until the next poll.
+7. Mark the job `status = 'completed'` (the table keeps one row per document and status, so the previous outcome is replaced) and take the next one. One job is one transaction; the worker sleeps only when the queue is empty.
 
 **Where do jobs come from?** Today, only `memory_mcp` writes them: every successful `create_*_note` / `update_document` call performs `_queue_embedding(doc_id)`. Files dropped directly into `${VAULT_ROOT}` on the filesystem are **not** automatically picked up — there is no inotify watcher in this distro. If you want to index a file you wrote by hand, call `memory_mcp.update_document(path=...)` or insert an `embedding_jobs` row manually.
 
 **Idempotency:** the sha256 check makes the worker safe to restart, safe to run on a freshly restored vault, and safe to point at an existing populated DB.
 
-**Failure handling:** embedding failures (e.g. model not downloaded, OOM) are logged and the file is skipped — the next loop retries. Postgres failures retry with exponential backoff.
+**Failure handling:** an embedding error (e.g. model not downloaded) is logged, the job is marked `failed` and the queue goes on. A `failed` job is queued again after 10 minutes. If the database connection is lost the worker exits and systemd restarts it.
 
 **FastEmbed model:** `intfloat/multilingual-e5-large`, 1024 dims, runs on CPU. First start downloads ~1GB into the FastEmbed cache. Subsequent starts are instant.
 
@@ -418,7 +418,7 @@ The whole point of Path B is that you can run multiple workspaces against one br
 - Each has its own Bearer in `agent_tokens`. `audit_log` attributes every write to the correct agent — never to a shared identity.
 - Each has its own write scopes. `coordinator-agent` writes decisions; `marketer-agent` writes external notes; `researcher-agent` writes nothing.
 - All read the **same** vault. A decision written by `coordinator-agent` shows up in `researcher-agent`'s recall the next time it queries.
-- All can use `swarm_mcp` to notify each other: `coordinator-agent` calls `gbrain-swarm.notify(to_agent='coder-agent', payload={...})`, `coder-agent` polls `list_my_pending()` and acks when done.
+- Agents that write can use `swarm_mcp` to notify each other (a recall-only one needs the `swarm` scope, see [security.md](security.md#messages-between-agents-and-the-task-board)): `coordinator-agent` calls `gbrain-swarm.notify(to_agent='coder-agent', payload={...})`, `coder-agent` polls `list_my_pending()` and acks when done.
 
 What multiple workspaces do **not** share locally: their own hot/warm/cold tiers. `coordinator-agent`'s `handoff.md` is private to its workspace. If two agents need to share a piece of state, it goes into the brain via `gbrain-memory`, not via the local memory layer.
 

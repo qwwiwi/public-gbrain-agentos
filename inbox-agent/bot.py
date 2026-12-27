@@ -9,12 +9,12 @@ the shared gbrain via memory-mcp).
 This closes the «I deployed it, I forwarded a YouTube link, nothing happened»
 UX cliff: every forward gets a synchronous ack and a final status reply.
 
-Env vars (read from os.environ; install-local.sh writes them to
-$INBOX_AGENT_HOME/.env):
-    INBOX_AGENT_HOME    e.g. ~/.claude-lab/inbox-agent
+Settings come from the environment and from $INBOX_AGENT_HOME/.env, which
+install-local.sh writes; the environment wins:
+    INBOX_AGENT_HOME    e.g. ~/.claude-lab/inbox-agent (environment only)
     PRINCE_CHAT_ID      numeric Telegram user id (only this id may forward).
-                        Set to "0" to disable allowlist (open to anyone — not
-                        recommended).
+                        Required: the bot does not start without it. "0" opens
+                        the bot to anyone (not recommended).
     TG_BOT_TOKEN_FILE   default: $INBOX_AGENT_HOME/secrets/telegram-bot-token
 
 Run as `python3 bot.py` or via the bundled systemd unit template.
@@ -51,6 +51,41 @@ URL_RE = re.compile(r"https?://[^\s]+")
 INBOX_AGENT_HOME = Path(
     os.environ.get("INBOX_AGENT_HOME", Path.home() / ".claude-lab/inbox-agent")
 )
+ENV_FILE = INBOX_AGENT_HOME / ".env"
+
+
+def _load_env_file(path: Path) -> None:
+    """Add the saved settings to the environment, keeping what is already set."""
+    if not path.is_file():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if line.startswith("export "):
+            line = line[len("export "):]
+        key, separator, value = line.partition("=")
+        if not separator or line.startswith("#"):
+            continue
+        value = value.split(" #", 1)[0].strip().strip("'\"")
+        if not os.environ.get(key.strip()):
+            os.environ[key.strip()] = value
+
+
+def _read_allowlist() -> set[int]:
+    """Who may talk to the bot; an empty set means everyone, by explicit "0".
+
+    A missing or mistyped id stops the bot instead of opening it.
+    """
+    raw = os.environ.get("PRINCE_CHAT_ID", "").strip()
+    if not re.fullmatch(r"[0-9]+", raw):
+        raise SystemExit(
+            "PRINCE_CHAT_ID не задан или это не число. Впиши свой числовой id "
+            f"Telegram в {ENV_FILE} строкой PRINCE_CHAT_ID=123456 (id подскажет "
+            "@userinfobot). 0 – отвечать всем, не советуем."
+        )
+    return {int(raw)} if int(raw) else set()
+
+
+_load_env_file(ENV_FILE)
 HOOK = INBOX_AGENT_HOME / "hooks" / "save-to-raw.sh"
 RAW_DIR = INBOX_AGENT_HOME / "raw"
 COMPILED_DIR = INBOX_AGENT_HOME / "compiled"
@@ -60,8 +95,7 @@ TOKEN_FILE = Path(
         str(INBOX_AGENT_HOME / "secrets" / "telegram-bot-token"),
     )
 )
-ALLOWLIST_RAW = os.environ.get("PRINCE_CHAT_ID", "0").strip()
-ALLOWLIST = {int(ALLOWLIST_RAW)} if ALLOWLIST_RAW not in ("", "0") else set()
+ALLOWLIST = _read_allowlist()
 
 
 def _read_token() -> str:
@@ -196,7 +230,10 @@ async def on_message(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
     type_hint, _url = _classify(text)
     rc, _out, err_last = await _run_hook(text, source_tag="telegram")
 
-    if rc == 0:
+    if _out:
+        # The hook speaks only to say that the note was not saved.
+        reply = _out
+    elif rc == 0:
         m = URL_RE.search(text)
         slug = _slug_from_url(m.group(0)) if m else f"text-{int(datetime.now(timezone.utc).timestamp())}"
         reply = f"Saved to knowledge base. Type: {type_hint}, slug: {slug}"

@@ -2,10 +2,18 @@
 """issue-agent-token.py — generate a Bearer token and register it in `agent_tokens`.
 
 Usage:
-    issue-agent-token.py --agent <name> --scopes 'read,write,80-error-patterns'
+    issue-agent-token.py --agent <name> --scopes '30-decisions,80-error-patterns'
+    issue-agent-token.py --agent <name> --scopes '' --read-scopes '*'   # recall only
     issue-agent-token.py --agent admin --scopes '*'
     issue-agent-token.py --agent <name> --revoke
     issue-agent-token.py --agent <name> --revoke-id <token_sha256_prefix>
+
+Scopes are vault folder names (see services/memory_mcp/path_guard.py), plus
+'10-tasks' (task board), 'swarm' (send and acknowledge messages between
+agents), 'slots' (slot tools) and '*' (everything). Any other name grants
+nothing and is refused. An agent that writes a folder, '10-tasks' or '*' may
+also send messages and read tasks; a recall-only one needs the right by name
+(docs/security.md).
 
 Behaviour:
     1. Generate a 256-bit random token (base64url, ~43 chars).
@@ -27,6 +35,14 @@ import os
 import secrets
 import sys
 from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+from services.memory_mcp.path_guard import ALLOWED_SCOPES  # noqa: E402
+
+# Vault folders, plus the scopes that are not folders and the wildcard.
+KNOWN_SCOPES = ALLOWED_SCOPES | {"10-tasks", "swarm", "slots", "*"}
 
 
 def load_dotenv(path: Path) -> None:
@@ -50,12 +66,27 @@ def parse_scopes(s: str) -> list[str]:
     return [item.strip() for item in s.split(",") if item.strip()]
 
 
+def scope_error(write_scopes: list[str], read_scopes: list[str]) -> str | None:
+    """Explain why these scopes would not work, or return None if they will."""
+    unknown = sorted(set(write_scopes + read_scopes) - KNOWN_SCOPES)
+    if unknown:
+        problem = f"unknown scope(s): {', '.join(unknown)} (they grant nothing)"
+    elif not write_scopes and not read_scopes:
+        problem = "these scopes grant nothing"
+    else:
+        return None
+    return (
+        f"{problem}. Valid scopes: {', '.join(sorted(KNOWN_SCOPES))}. "
+        "For a recall-only token use: --scopes '' --read-scopes '*'"
+    )
+
+
 def _resolve_db_kwargs() -> dict[str, str | int]:
     """Build asyncpg connect kwargs from env. Mirrors services/shared/config.py logic."""
     db_name = os.environ.get("PG_DATABASE", "gbrain")
     db_user = os.environ.get("PG_USER", "gbrain")
     db_host = os.environ.get("PG_HOST", "/var/run/postgresql")
-    db_port = int(os.environ.get("PG_PORT", "5432"))
+    db_port = int(os.environ.get("PG_PORT") or "5432")
     db_password = os.environ.get("PG_PASSWORD", "")
 
     kwargs: dict[str, str | int] = {
@@ -145,12 +176,12 @@ def main(argv: list[str]) -> int:
     parser.add_argument(
         "--scopes",
         default=None,
-        help="comma-separated scopes (e.g. 'read,write,80-error-patterns') or '*' for admin",
+        help="comma-separated folders (e.g. '30-decisions,90-inbox') or '*' for admin",
     )
     parser.add_argument(
         "--read-scopes",
         default=None,
-        help="separate read scopes (defaults to same as --scopes)",
+        help="read scopes; omitted: same as --scopes; '': no read access",
     )
     parser.add_argument(
         "--revoke",
@@ -164,8 +195,7 @@ def main(argv: list[str]) -> int:
     )
     args = parser.parse_args(argv)
 
-    repo_root = Path(__file__).resolve().parent.parent
-    load_dotenv(repo_root / ".env")
+    load_dotenv(REPO_ROOT / ".env")
 
     try:
         import asyncpg  # noqa: F401 - presence check
@@ -182,11 +212,17 @@ def main(argv: list[str]) -> int:
         print(f"# revoked {n} token(s) for agent={args.agent}", file=sys.stderr)
         return 0 if n > 0 else 1
 
-    if not args.scopes:
+    if args.scopes is None:
         parser.error("either --scopes or --revoke/--revoke-id is required")
 
     write_scopes = parse_scopes(args.scopes)
-    read_scopes = parse_scopes(args.read_scopes) if args.read_scopes else write_scopes
+    read_scopes = (
+        write_scopes if args.read_scopes is None else parse_scopes(args.read_scopes)
+    )
+
+    error = scope_error(write_scopes, read_scopes)
+    if error:
+        parser.error(error)
 
     token = asyncio.run(_issue(args.agent, write_scopes, read_scopes))
 

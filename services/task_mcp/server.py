@@ -12,12 +12,13 @@ from fastmcp import FastMCP
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from services.shared.asgi_auth import HermesAwareAuthMiddleware
+from services.shared.asgi_auth import HermesAwareAuthMiddleware, ingress_verifier
 from services.shared.auth import (
     AgentContext,
     AuthValue,
     authenticate_captured,
     check_write_scope,
+    require_task_read,
     resolve_request_identity,
 )
 from services.shared.config import Config
@@ -51,13 +52,13 @@ class AuthCaptureMiddleware(HermesAwareAuthMiddleware):
     """
 
     def __init__(self, app):
-        super().__init__(app, _REQUEST_AUTH)
+        super().__init__(app, _REQUEST_AUTH, ingress_verifier(lambda: _get_pool()))
 
 
 @asynccontextmanager
 async def lifespan(server: FastMCP) -> AsyncIterator[dict[str, object]]:
     """Initialize DB pool on startup, close on shutdown."""
-    config = Config(mcp_port=int(os.environ.get("MCP_PORT", str(DEFAULT_PORT))))
+    config = Config(mcp_port=int(os.environ.get("MCP_PORT") or DEFAULT_PORT))
     pool = await get_pool(config)
     logger.info("task-mcp started: port=%d", config.mcp_port)
     try:
@@ -90,7 +91,7 @@ def _gated_tool(tool_name: str, **kwargs):
 
 async def _get_pool() -> asyncpg.Pool:
     """Return the shared connection pool."""
-    config = Config(mcp_port=int(os.environ.get("MCP_PORT", str(DEFAULT_PORT))))
+    config = Config(mcp_port=int(os.environ.get("MCP_PORT") or DEFAULT_PORT))
     return await get_pool(config)
 
 
@@ -106,7 +107,7 @@ async def _resolve_caller(ctx: Any, pool: asyncpg.Pool) -> AgentContext:
     -- the ContextVar is the source of truth once the ASGI middleware
     has run.
     """
-    config = Config(mcp_port=int(os.environ.get("MCP_PORT", str(DEFAULT_PORT))))
+    config = Config(mcp_port=int(os.environ.get("MCP_PORT") or DEFAULT_PORT))
     return await resolve_request_identity(
         _REQUEST_AUTH,
         pool,
@@ -121,6 +122,11 @@ def _require_write(agent_ctx: AgentContext) -> None:
         raise PermissionError(
             f"Agent {agent_ctx.agent!r} lacks write scope {TASKS_WRITE_SCOPE!r}"
         )
+
+
+async def _authorize_read(ctx: Any, pool: asyncpg.Pool) -> None:
+    """Authenticate the caller and check that it may read the task board."""
+    require_task_read(await _resolve_caller(ctx, pool))
 
 
 # ---------------------------------------------------------------------------
@@ -198,7 +204,7 @@ async def task_get(
 ) -> dict[str, Any] | None:
     """Fetch a single task by ID. Returns null if not found."""
     pool = await _get_pool()
-    await _resolve_caller(ctx, pool)
+    await _authorize_read(ctx, pool)
     return await store.get_task(pool, task_id)
 
 
@@ -211,7 +217,7 @@ async def task_list(
 ) -> list[dict[str, Any]]:
     """List tasks with optional filters by assignee and/or status."""
     pool = await _get_pool()
-    await _resolve_caller(ctx, pool)
+    await _authorize_read(ctx, pool)
     clamped_limit = max(1, min(limit, 500))
     return await store.list_tasks(pool, assignee, status, clamped_limit)
 
@@ -338,7 +344,7 @@ async def task_history(
 ) -> list[dict[str, Any]]:
     """Return status transition history for a task. Read-only."""
     pool = await _get_pool()
-    await _resolve_caller(ctx, pool)
+    await _authorize_read(ctx, pool)
     return await store.list_task_history(pool, task_id)
 
 
@@ -379,7 +385,7 @@ async def agent_status(
 ) -> dict[str, Any] | None:
     """Fetch a single agent's status by name. Returns null if not found."""
     pool = await _get_pool()
-    await _resolve_caller(ctx, pool)
+    await _authorize_read(ctx, pool)
     return await agents_store.get_agent(pool, agent_name)
 
 
@@ -390,13 +396,13 @@ async def agent_list(
 ) -> list[dict[str, Any]]:
     """List all registered agents, optionally filtered by status."""
     pool = await _get_pool()
-    await _resolve_caller(ctx, pool)
+    await _authorize_read(ctx, pool)
     return await agents_store.list_agents(pool, status)
 
 
 if __name__ == "__main__":
     import uvicorn
-    port = int(os.environ.get("MCP_PORT", str(DEFAULT_PORT)))
+    port = int(os.environ.get("MCP_PORT") or DEFAULT_PORT)
     host = os.environ.get("MCP_HOST", "0.0.0.0")
     logger.info("Starting task-mcp on %s:%d (with auth middleware)", host, port)
     app = mcp.http_app(transport="streamable-http")
