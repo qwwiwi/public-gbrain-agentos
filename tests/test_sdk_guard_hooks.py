@@ -177,3 +177,19 @@ def test_stop_hook_invalid_json_runs_through(tmp_path: Path) -> None:
     hot = ws / "core" / "hot" / "recent.md"
     assert hot.exists()
     assert "[stop-hook]" in hot.read_text()
+
+
+def test_stop_hook_records_what_the_agent_answered(tmp_path: Path) -> None:
+    """The input is what Claude Code sends to a Stop hook."""
+    ws = _make_ws(tmp_path)
+    proc = _run_hook(
+        STOP_HOOK,
+        ws,
+        stdin=(
+            '{"session_id":"s","transcript_path":"/tmp/t.jsonl","cwd":"/tmp",'
+            '"hook_event_name":"Stop","stop_hook_active":false,'
+            '"last_assistant_message":"Moved the backup to 03:00."}'
+        ),
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "Moved the backup to 03:00." in (ws / "core/hot/recent.md").read_text(encoding="utf-8")

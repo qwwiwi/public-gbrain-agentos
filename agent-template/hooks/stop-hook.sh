@@ -76,7 +76,7 @@ raw = os.environ["PAYLOAD_E"]
 text = ""
 try:
     obj = json.loads(raw)
-    for key in ("assistant_response", "summary", "last_message", "transcript", "text"):
+    for key in ("last_assistant_message", "assistant_response", "summary", "last_message", "transcript", "text"):
         v = obj.get(key)
         if isinstance(v, str) and v.strip():
             text = v.strip()
