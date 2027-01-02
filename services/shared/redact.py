@@ -62,10 +62,12 @@ def _could_be_secret(value: str) -> bool:
 
 
 def _mixed(value: str) -> bool:
-    """Letters and digits together, or a long value in mixed case."""
+    """Letters and digits together, or longer than words are."""
     if len(value) < 8 or not _could_be_secret(value):
         return False
     if _LETTER_AND_DIGIT.match(value):
+        return True
+    if len(value) >= 16 and re.fullmatch(r"[A-Za-z]+", value):
         return True
     return len(value) >= 20 and len(re.findall(r"[a-z][A-Z]", value)) >= 3
 
@@ -99,7 +101,7 @@ def _assigned(value: str, is_password: bool) -> bool:
     if len(value) >= 4 and _LETTER_AND_DIGIT.match(value):
         return True
     # A long value, unless it is the name of a variable.
-    return len(value) >= 16 and not re.fullmatch(r"[a-z]+(?:_[a-z]+)*", value)
+    return len(value) >= 16 and not re.fullmatch(r"[a-z]+(?:_[a-z]+)+", value)
 
 
 # --- where credentials appear in text ----------------------------------------
@@ -214,6 +216,10 @@ _RULES: tuple[tuple[re.Pattern[str], Callable[[re.Match[str]], bool]], ...] = (
         rf"(?:(?P<quote>[\"'])(?=[^\"'\r\n]+[\"']))?(?P<value>(?(quote)[^\"'\r\n]+|{_VALUE}))"),
      _after_equals),
     (_compile(rf"(?P<name>{_PASSWORD_NAME}|{_OTHER_NAME}|ключ):[ \t]{{0,5}}{_QUOTE}?(?P<value>{_VALUE})"),
+     _after_colon),
+    # "Password for the database: ..."
+    (_compile(
+        rf"(?P<name>{_PASSWORD_NAME})(?:[ \t]\w{{1,20}}){{1,4}}:[ \t]{{0,5}}{_QUOTE}?(?P<value>{_VALUE})"),
      _after_colon),
     (_compile(rf"--[\w-]{{0,30}}?{_NAME}[ \t]{{1,5}}{_QUOTE}?(?P<value>{_VALUE})"), _after_colon),
     (_compile(rf"{_NAME}\s{{1,5}}(?:is|это|[-–—])\s{{1,5}}{_QUOTE}?(?P<value>{_VALUE})"),
