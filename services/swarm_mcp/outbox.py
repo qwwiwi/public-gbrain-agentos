@@ -15,6 +15,9 @@ logger = logging.getLogger(__name__)
 BACKOFF_BASE_SEC = 10
 BACKOFF_CAP_SEC = 300
 
+# The id is printed in the prompt and used in a file name by the webhook listener.
+MAX_TASK_ID_LENGTH = 128
+
 
 def compute_backoff_seconds(attempts: int) -> int:
     """Exponential backoff: 10s × 2^(n-1), capped at 300s."""
@@ -38,9 +41,15 @@ async def enqueue(
     task_id: str | None = None,
     max_attempts: int = 5,
 ) -> str:
-    """Insert a pending delivery row. Returns task_id (idempotent on conflict)."""
+    """Insert a pending delivery row. Returns task_id (idempotent on conflict).
+
+    Raises:
+        ValueError: If the caller's task_id is longer than MAX_TASK_ID_LENGTH.
+    """
     if task_id is None:
         task_id = make_task_id(from_agent, to_agent)
+    elif len(task_id) > MAX_TASK_ID_LENGTH:
+        raise ValueError(f"task_id is longer than {MAX_TASK_ID_LENGTH} characters")
 
     row = await pool.fetchrow(
         """

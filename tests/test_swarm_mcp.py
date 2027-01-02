@@ -21,11 +21,13 @@ from services.swarm_mcp.outbox import (
     BACKOFF_BASE_SEC,
     BACKOFF_CAP_SEC,
     compute_backoff_seconds,
+    enqueue,
     make_task_id,
 )
 from services.swarm_mcp.server import _REQUEST_AUTH
 from services.swarm_mcp.worker import (
     _PROMPT_MAX,
+    _deliver_one,
     _format_virtual_prompt,
     _load_gateways,
     _render_payload_content,
@@ -92,6 +94,86 @@ def test_render_tolerates_non_json_values_and_non_str_keys():
                                    "tags": {3, }})
     assert "1: numeric key" in out
     assert "2026-01-02" in out
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["token", "api_key", "X-Api-Key", "accessToken", "authorization", "password",
+     "client_secret", "cookie", "private_key", "credentials", "auth", "tokens"],
+)
+def test_prompt_hides_values_that_look_like_credentials(key: str) -> None:
+    # The prompt may be relayed to a chat, so a key sent by mistake stays out.
+    for payload in (
+        {key: "LEAKED"},
+        {"context": [{"deep": {key: "LEAKED"}}]},
+        {"body": {key: "LEAKED"}},
+        {"title": {key: "LEAKED"}},
+    ):
+        prompt = _format_virtual_prompt("alice", "bob", "t::1", payload)
+        assert "LEAKED" not in prompt, payload
+        assert "looks like a credential" in prompt
+
+
+def test_prompt_keeps_fields_that_only_resemble_credentials() -> None:
+    prompt = _format_virtual_prompt("alice", "bob", "t::1", {
+        "max_tokens": 4096, "tokens": 1500, "author": "carol", "tokenizer": "bpe",
+    })
+    for kept in ("max_tokens: 4096", "tokens: 1500", "author: carol", "tokenizer: bpe"):
+        assert kept in prompt
+
+
+def test_prompt_filters_structures_given_as_body_title_and_urgency() -> None:
+    prompt = _format_virtual_prompt("alice", "bob", "t::1", {
+        "body": {"_route": "HIDDEN", "ask": "KEEP-BODY"},
+        "title": ["KEEP-TITLE", {"_route": "HIDDEN"}],
+        "urgency": {"_route": "HIDDEN", "level": "KEEP-LEVEL"},
+    })
+    assert "HIDDEN" not in prompt
+    for kept in ("KEEP-BODY", "KEEP-TITLE", "KEEP-LEVEL"):
+        assert kept in prompt
+
+
+def test_long_title_and_urgency_do_not_push_the_prompt_over_the_limit() -> None:
+    title = "START " + "x" * 300 + " MIDDLE " + "x" * 9000
+    prompt = _format_virtual_prompt(
+        "alice", "bob", "t::1", {"title": title, "urgency": "u" * 9000}
+    )
+    assert len(prompt) <= _PROMPT_MAX
+    assert "Task: START" in prompt
+    # The rest of the title is not lost: it moves into the text below the header.
+    assert "MIDDLE" in prompt
+    assert 'swarm.ack(task_id="t::1")' in prompt
+
+
+def _nested(levels: int) -> dict[str, object]:
+    value: dict[str, object] = {"bottom": "x"}
+    for _ in range(levels):
+        value = {"n": value}
+    return value
+
+
+def test_deeply_nested_payload_is_rendered_up_to_a_depth() -> None:
+    prompt = _format_virtual_prompt("alice", "bob", "t::1", {"q": "KEEP", "ctx": _nested(5000)})
+    assert "KEEP" in prompt
+    assert 'swarm.ack(task_id="t::1")' in prompt
+
+
+def test_payload_that_cannot_be_rendered_fails_alone() -> None:
+    # An exception here would leave the whole batch undelivered, every time.
+    row = {
+        "task_id": "t::1", "from_agent": "alice", "to_agent": "bob",
+        "payload_json": '{"n":' * 100_000 + "1" + "}" * 100_000,
+    }
+    status, error = asyncio.run(
+        _deliver_one(None, {"bob": "http://127.0.0.1:1/"}, row)  # type: ignore[arg-type]
+    )
+    assert status == "failed"
+    assert "cannot be rendered" in error
+
+
+def test_too_long_task_id_is_refused_before_it_is_stored() -> None:
+    with pytest.raises(ValueError, match="128"):
+        asyncio.run(enqueue(None, "alice", "bob", {"q": "?"}, task_id="t" * 129))  # type: ignore[arg-type]
 
 
 # --- Tool-gating helpers -----------------------------------------------------

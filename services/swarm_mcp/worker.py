@@ -173,34 +173,80 @@ def _hmac_outbound_enabled() -> bool:
 _PROMPT_HIDDEN_KEYS = frozenset({"title", "body", "urgency"})
 # Chat gateways may relay this to a real chat; clamp below the 4096-char limit.
 _PROMPT_MAX = 3800
+# The header is never truncated, so what the sender puts there is bounded.
+_TITLE_MAX = 200
+_URGENCY_MAX = 40
+# Deeper levels are cut: nobody reads them, and they exhaust the call stack.
+_MAX_DEPTH = 20
+
+# The prompt may end up in a chat: values under these names are not shown.
+# Compared with the end of the key in lower case without punctuation.
+_CREDENTIAL_KEY_ENDINGS = (
+    "token", "apikey", "secret", "secrets", "password", "passwords", "passwd",
+    "authorization", "cookie", "cookies", "privatekey", "accesskey",
+    "credential", "credentials", "bearer",
+)
+_HIDDEN_CREDENTIAL = "[hidden: looks like a credential]"
 
 
-def _strip_internal(value: object) -> object:
-    """Recursively drop ``_``-prefixed dict keys (internal routing metadata)."""
+def _is_credential(key: object, value: object) -> bool:
+    """Whether the field looks like a key or password sent by mistake."""
+    name = "".join(ch for ch in str(key).lower() if ch.isalnum())
+    if name == "auth" or name.endswith(_CREDENTIAL_KEY_ENDINGS):
+        return True
+    # "max_tokens": 4096 is a count, "tokens": "..." is not.
+    return name.endswith("tokens") and isinstance(value, (str, list, dict))
+
+
+def _for_display(value: object, depth: int = 0) -> object:
+    """Copy a payload value without what the prompt must not show.
+
+    Drops ``_``-prefixed dict keys (internal routing metadata), hides values
+    that look like credentials and cuts levels deeper than ``_MAX_DEPTH``.
+    """
+    if not isinstance(value, (dict, list)):
+        return value
+    if depth >= _MAX_DEPTH:
+        return "…"
     if isinstance(value, dict):
-        return {k: _strip_internal(v) for k, v in value.items() if not str(k).startswith("_")}
-    if isinstance(value, list):
-        return [_strip_internal(v) for v in value]
-    return value
+        return {
+            k: _HIDDEN_CREDENTIAL if _is_credential(k, v) else _for_display(v, depth + 1)
+            for k, v in value.items()
+            if not str(k).startswith("_")
+        }
+    return [_for_display(v, depth + 1) for v in value]
+
+
+def _display_text(value: object) -> str:
+    """Render one payload value as text; empty values give an empty string."""
+    value = _for_display(value)
+    if value is None or value == "" or (isinstance(value, (list, dict)) and not value):
+        return ""
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False, indent=2, default=str)
+
+
+def _shorten(text: str, limit: int) -> str:
+    """Cut ``text`` to ``limit`` characters, marking the cut."""
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
 def _render_payload_content(payload: dict) -> str:
     """Render the substantive payload fields (beyond title/body) as text.
 
-    Internal ``_``-prefixed keys are hidden at every nesting level; keys are
-    coerced with ``str`` and non-JSON values with ``default=str`` so a
-    malformed payload never raises.
+    Internal ``_``-prefixed keys and credential-like values are hidden at every
+    nesting level; keys are coerced with ``str`` and non-JSON values with
+    ``default=str`` so an odd payload does not raise.
     """
     parts: list[str] = []
     for k, v in payload.items():
         key = str(k)
         if key in _PROMPT_HIDDEN_KEYS or key.startswith("_"):
             continue
-        v = _strip_internal(v)
-        if v is None or v == "" or (isinstance(v, (list, dict)) and not v):
-            continue
-        rendered = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False, indent=2, default=str)
-        parts.append(f"{key}: {rendered}")
+        rendered = _HIDDEN_CREDENTIAL if _is_credential(key, v) else _display_text(v)
+        if rendered:
+            parts.append(f"{key}: {rendered}")
     return "\n".join(parts)
 
 
@@ -233,10 +279,18 @@ def _format_virtual_prompt(from_agent: str, to_agent: str, task_id: str, payload
       smoke pings via `_smoke=true`. These skip the full report + dual-notify flow
       which would otherwise cause infinite recursion (coordinator → coordinator).
     """
-    title = payload.get("title") or "(no title)"
-    body = payload.get("body") or ""
-    urgency = payload.get("urgency") or payload.get("_priority") or "normal"
-    reason = payload.get("_escalation_reason") or ""
+    full_title = _display_text(payload.get("title")) or "(no title)"
+    title = _shorten(full_title, _TITLE_MAX)
+    body = _display_text(payload.get("body"))
+    if title != full_title:
+        body = f"Full title: {full_title}\n{body}"
+    urgency = _shorten(
+        _display_text(payload.get("urgency"))
+        or _display_text(payload.get("_priority"))
+        or "normal",
+        _URGENCY_MAX,
+    )
+    reason = _display_text(payload.get("_escalation_reason"))
     extra = ""
     if reason:
         extra = f"\nEscalation reason: {reason}"
@@ -255,7 +309,7 @@ def _format_virtual_prompt(from_agent: str, to_agent: str, task_id: str, payload
         if is_to_coordinator:
             kind_hint = (
                 "retro-summary"
-                if str(title).startswith("Report from") or payload.get("_origin_task")
+                if title.startswith("Report from") or payload.get("_origin_task")
                 else "request to coordinator"
             )
         else:
@@ -359,11 +413,18 @@ async def _deliver_one(
     if not url:
         return "retry", f"no gateway URL for agent={to_agent}"
 
-    payload = json.loads(row["payload_json"])
+    try:
+        message = _format_virtual_prompt(
+            row["from_agent"], to_agent, row["task_id"], json.loads(row["payload_json"])
+        )
+    except Exception as exc:
+        # Raising would end the batch without a record, and the same row would
+        # stop every later batch. A retry would fail the same way.
+        return "failed", f"payload cannot be rendered: {type(exc).__name__}"
     # Repackage into gateway webhook schema.
     body = {
         "agentId": to_agent,
-        "message": _format_virtual_prompt(row["from_agent"], to_agent, row["task_id"], payload),
+        "message": message,
         "chatId": OWNER_CHAT_ID,
     }
 
