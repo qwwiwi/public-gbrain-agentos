@@ -4,15 +4,15 @@
 Usage:
     issue-agent-token.py --agent <name> --scopes '30-decisions,80-error-patterns'
     issue-agent-token.py --agent <name> --scopes '' --read-scopes '*'   # recall only
-    issue-agent-token.py --agent admin --scopes '*'
+    issue-agent-token.py --agent admin --scopes '*' --read-scopes '*,swarm-all'
     issue-agent-token.py --agent <name> --revoke
     issue-agent-token.py --agent <name> --revoke-id <token_sha256_prefix>
 
 Scopes are vault folder names (see services/memory_mcp/path_guard.py), plus
 '10-tasks' (task board), 'swarm' (send and acknowledge messages between
 agents), 'swarm-all' (read scope: see the messages of all agents), 'slots'
-(slot tools) and '*' (everything). Any other name grants nothing and is
-refused. An agent that writes a folder, '10-tasks' or '*' may also send
+(slot tools) and '*' (everything except 'swarm-all', which is always given by
+name). Any other name grants nothing and is refused. An agent that writes a folder, '10-tasks' or '*' may also send
 messages and read tasks; a recall-only one needs the right by name
 (docs/security.md).
 

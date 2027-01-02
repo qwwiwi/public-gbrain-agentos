@@ -59,7 +59,7 @@ If you leave `--read-scopes` out, the agent reads the same folders it writes. If
 | Right | Tools | Who has it |
 |---|---|---|
 | Change deliveries | `notify`, `ack`, `broadcast`, `escalate` | `swarm` in the write scopes, or a working agent |
-| See the messages of **all** agents | `stats`, `get_delivery`, `list_recent_deliveries` | `swarm-all` in the read scopes, or `*` in the write scopes (the admin token) |
+| See the messages of **all** agents | `stats`, `get_delivery`, `list_recent_deliveries` | `swarm-all` in the read scopes, always by name: `*` does not include it. The installer gives it to the admin token |
 | Read the task board | `task_get`, `task_list`, `task_history`, `agent_status`, `agent_list` | `10-tasks` in the read scopes, or a working agent |
 
 A **working agent** is one whose write scopes hold a vault folder, `10-tasks` or `*`. So tokens issued before this rule to agents that write keep working unchanged. A `*` in the **read** scopes is about notes and grants none of these rights. Changing tasks still needs `10-tasks` in the write scopes ([task-mcp-integration.md](task-mcp-integration.md)).
@@ -77,7 +77,7 @@ An agent that only receives messages still gets them without any right: the work
 
 `ack` closes only a delivery addressed to the caller. For someone else's it changes nothing and answers `acked: false`, whatever rights the token has.
 
-`swarm-all` is for you, the owner: a dashboard of the whole queue, for example. Without it the three tools in that row work for every agent, but show only what the agent itself sent or received. To give it to an existing token:
+`swarm-all` is for you, the owner: a dashboard of the whole queue, for example. The `admin` token has it: a new install issues the token with it, and an upgrade to 0.2.0 adds it to the `admin` token you already have. Without it the three tools in that row work for every agent, but show only what the agent itself sent or received. To give it to an existing token:
 
 ```bash
 sudo -u gbrain psql -d gbrain -c "UPDATE agent_tokens SET can_read_scopes = array_append(can_read_scopes, 'swarm-all') WHERE agent='<name>' AND NOT ('swarm-all' = ANY(can_read_scopes));"

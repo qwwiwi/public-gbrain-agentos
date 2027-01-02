@@ -239,10 +239,11 @@ def require_swarm_change(agent_ctx: AgentContext) -> None:
 def may_read_whole_queue(agent_ctx: AgentContext) -> bool:
     """Whether the token may see messages between other agents.
 
-    That is the operator's right: it is given by name or comes with the ``*``
-    write scope of the admin token. A ``*`` read scope is about notes.
+    That is the operator's right and it is given only by name. ``*`` does not
+    include it: in the read scopes it is about notes, in the write scopes about
+    changes. The installer names it for the admin token.
     """
-    return SWARM_ALL_SCOPE in agent_ctx.read_scopes or "*" in agent_ctx.write_scopes
+    return SWARM_ALL_SCOPE in agent_ctx.read_scopes
 
 
 def require_task_read(agent_ctx: AgentContext) -> None:

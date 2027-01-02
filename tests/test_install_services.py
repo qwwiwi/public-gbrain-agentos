@@ -398,7 +398,7 @@ def test_admin_token_file_is_private_from_the_start(tmp_path: Path) -> None:
     done = _run(
         "umask 022; chown() { :; }\n"
         # The mode while the token is being written.
-        f"sudo() {{ stat -c %a '{token}' > '{tmp_path}/mode'; echo tok; }}\n"
+        f"sudo() {{ stat -c %a '{token}' > '{tmp_path}/mode'; echo \"$*\" > '{tmp_path}/args'; echo tok; }}\n"
         f"INSTALL_DIR='{install}' SERVICE_USER=gbrain\n"
         "PG_HOST=h PG_PORT=1 PG_DATABASE=d PG_USER=u PG_PASSWORD=p\n"
         + _section("10. admin token", "11. FastEmbed")
@@ -407,6 +407,9 @@ def test_admin_token_file_is_private_from_the_start(tmp_path: Path) -> None:
     assert done.returncode == 0, done.stderr
     assert (tmp_path / "mode").read_text(encoding="utf-8").strip() == "600"
     assert token.read_text(encoding="utf-8") == "tok\n"
+    # '*' alone does not open the messages of other agents.
+    issued = (tmp_path / "args").read_text(encoding="utf-8")
+    assert "--agent admin --scopes * --read-scopes *,swarm-all" in issued
 
 
 TOKEN = "smoke-token-that-must-stay-private"

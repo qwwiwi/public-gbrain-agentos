@@ -132,7 +132,7 @@ Plain markdown on a filesystem, mounted at `${VAULT_ROOT}` (default `/opt/gbrain
 |---|---|
 | `10-tasks` | The task board (`task_mcp`): changing tasks with write, reading them with read. The folder `60-tasks` does **not** give this right |
 | `swarm` | Sending and acknowledging messages, for a token that writes to no folder |
-| `swarm-all` | With read: the messages of all agents, not only one's own |
+| `swarm-all` | With read: the messages of all agents, not only one's own. Given only by name, `*` does not include it |
 | `slots` | The `slot_*` tools |
 
 **File naming:** the tools write `YYYY-MM-DD-<slug>.md`; external notes go into a subfolder per source, a daily log is `YYYY-MM-DD.md`, a handoff `<from>-to-<to>-YYYY-MM-DD.md`.

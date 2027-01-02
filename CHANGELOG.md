@@ -30,7 +30,7 @@ The first numbered release. Installs made before it have no `/opt/gbrain/VERSION
 
   See [docs/security.md](docs/security.md#messages-between-agents-and-the-task-board).
 - **`ack` closes only messages addressed to the caller.** For somebody else's message it answers `acked: false` and changes nothing.
-- **An agent sees only its own messages in the queue.** `stats`, `get_delivery` and `list_recent_deliveries` (shown with `GBRAIN_TOOLS=all`) cover what the caller sent or received. To see the messages of all agents a token needs `swarm-all` in the read scopes; the admin token has the right already.
+- **An agent sees only its own messages in the queue.** `stats`, `get_delivery` and `list_recent_deliveries` (shown with `GBRAIN_TOOLS=all`) cover what the caller sent or received. To see the messages of all agents a token needs `swarm-all` in the read scopes; `*` does not include it. The installer gives it to the `admin` token, on an upgrade too (migration `007_admin_queue_right.sql`). For any other token:
 
   ```bash
   sudo -u gbrain psql -d gbrain -c "UPDATE agent_tokens SET can_read_scopes = array_append(can_read_scopes, 'swarm-all') WHERE agent='<name>' AND NOT ('swarm-all' = ANY(can_read_scopes));"

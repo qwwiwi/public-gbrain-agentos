@@ -460,7 +460,7 @@ if [ ! -s "$ADMIN_TOKEN_FILE" ]; then
     PG_DATABASE="$PG_DATABASE" PG_USER="$PG_USER" PG_PASSWORD="$PG_PASSWORD" \
       sudo -E -u "$SERVICE_USER" "$INSTALL_DIR/.venv/bin/python" \
       "$INSTALL_DIR/scripts/issue-agent-token.py" \
-      --agent admin --scopes '*' \
+      --agent admin --scopes '*' --read-scopes '*,swarm-all' \
       > "$ADMIN_TOKEN_FILE"
     chmod 600 "$ADMIN_TOKEN_FILE"
     chown "$SERVICE_USER":"$SERVICE_USER" "$ADMIN_TOKEN_FILE"

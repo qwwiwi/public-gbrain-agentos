@@ -17,7 +17,8 @@ import pytest_asyncio
 from services.swarm_mcp import outbox
 from services.swarm_mcp import server as swarm
 
-MIGRATION = Path(__file__).resolve().parent.parent / "migrations" / "001_initial_schema.sql"
+MIGRATIONS = Path(__file__).resolve().parent.parent / "migrations"
+MIGRATION = MIGRATIONS / "001_initial_schema.sql"
 
 
 def _table(name: str) -> str:
@@ -29,7 +30,7 @@ def _table(name: str) -> str:
 
 @pytest_asyncio.fixture
 async def pool(postgres: dict[str, str]) -> AsyncIterator[asyncpg.Pool]:
-    """An empty queue and three agents; the token of each is its name."""
+    """An empty queue and its agents; the token of each is its name."""
     async with asyncpg.create_pool(
         host=postgres["PGHOST"], user=postgres["PGUSER"], database=postgres["PGDATABASE"],
         min_size=1, max_size=4,
@@ -41,7 +42,8 @@ async def pool(postgres: dict[str, str]) -> AsyncIterator[asyncpg.Pool]:
             ("bob", ["swarm"], ["*"]),
             ("reader", [], ["*"]),
             ("dashboard", [], ["*", "swarm-all"]),
-            ("admin", ["*"], ["*"]),
+            ("admin", ["*"], ["*", "swarm-all"]),
+            ("full-writer", ["*"], ["*"]),
         ):
             await pool.execute(
                 "INSERT INTO agent_tokens (agent, token_sha256, can_write_scopes, can_read_scopes)"
@@ -102,7 +104,7 @@ async def test_id_of_another_message_is_refused(
     assert await pool.fetch("SELECT * FROM delivery_outbox") == [before]
 
 
-@pytest.mark.parametrize("agent", ["reader", "alice"])
+@pytest.mark.parametrize("agent", ["reader", "alice", "full-writer"])
 async def test_agent_sees_only_its_own_messages_in_the_queue(
     as_agent: Any, pool: asyncpg.Pool, agent: str
 ) -> None:
@@ -130,3 +132,36 @@ async def test_operator_sees_the_whole_queue(
     assert [row["task_id"] for row in await as_agent(agent, "list_recent_deliveries")] == ["foreign"]
     assert (await as_agent(agent, "get_delivery", task_id="foreign"))["payload"] == {"text": "hi"}
     assert await as_agent(agent, "stats") == {"pending": 1}
+
+
+async def test_upgrade_gives_the_installers_admin_the_whole_queue_by_name(
+    as_agent: Any, pool: asyncpg.Pool
+) -> None:
+    """Before 0.2.0 the installer issued the admin token without 'swarm-all'."""
+    await pool.execute("UPDATE agent_tokens SET can_read_scopes = '{*}' WHERE agent = 'admin'")
+    await outbox.enqueue(pool, "bob", "carol", {"text": "hi"}, "foreign")
+    assert await as_agent("admin", "list_recent_deliveries") == []
+
+    for _ in range(2):
+        for path in sorted(MIGRATIONS.glob("*admin*.sql")):
+            await pool.execute(path.read_text(encoding="utf-8"))
+
+    assert [row["task_id"] for row in await as_agent("admin", "list_recent_deliveries")] == ["foreign"]
+    rights = dict(await pool.fetch("SELECT agent, can_read_scopes FROM agent_tokens"))
+    assert rights == {
+        "alice": ["30-decisions"], "bob": ["*"], "reader": ["*"],
+        "dashboard": ["*", "swarm-all"], "admin": ["*", "swarm-all"], "full-writer": ["*"],
+    }
+
+
+async def test_upgrade_leaves_an_admin_without_full_rights_alone(pool: asyncpg.Pool) -> None:
+    await pool.execute(
+        "UPDATE agent_tokens SET can_write_scopes = '{90-inbox}', can_read_scopes = '{90-inbox}'"
+        " WHERE agent = 'admin'"
+    )
+
+    (migration,) = MIGRATIONS.glob("*admin*.sql")
+    await pool.execute(migration.read_text(encoding="utf-8"))
+
+    read = await pool.fetchval("SELECT can_read_scopes FROM agent_tokens WHERE agent = 'admin'")
+    assert read == ["90-inbox"]

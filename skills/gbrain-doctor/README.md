@@ -96,7 +96,7 @@ Verdict: FAIL (34 pass, 6 warn, 1 fail, 5 skip) -- output redacted and safe to p
 |---|---|---|
 | G1 | MCP config + connectivity: required servers present (`tasks` optional), specs well-formed, `tools/list`, recall/swarm stats. | Fail on timeout/401/403/5xx/protocol error. |
 | G2 | Identity + token: unauth request denied (401/403), agent identity resolved, bearer non-placeholder/consistency, redaction selftest. | A `200` without Bearer is a fail. |
-| G3 | Swarm: recent acked ratio, this agent's pending depth, fetch a recent delivery by id. | Warns on empty data. |
+| G3 | Swarm: recent acked ratio, this agent's pending depth, fetch a recent delivery by id. | Warns on empty data. Covers the deliveries this agent sent or received; those of all agents only with `swarm-all` in the token's read scopes (`*` does not include it). |
 | G4 | Recall: `recall` probe, `recent`, `reindex_check` drift. | `reindex_check` exception (e.g. OperationalError) is a fail. |
 | G5 | Memory: write tools registered, tool schemas readable, write probe held as `skip` (read-only default). | True write is manual only. |
 | G6 | Hooks parity: manifest loaded, settings layers parse, no `disableAllHooks`, expected events registered, command paths exist, scripts executable, plugin refs enabled, event names valid, not local-only, basenames match, blocking hooks not async, Stop freshness, PreCompact snapshot. | Critical — a missing hook silently breaks a feature. |
