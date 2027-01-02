@@ -129,7 +129,7 @@ Verify with the doctor:
 
 ```bash
 # The doctor reads the services' settings itself and runs its checks as their user.
-sudo /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/gbrain_doctor.py
+sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/gbrain_doctor.py
 # expect: hmac_secret_health [PASS] 1 HMAC agent(s) healthy: ['hermes-agent']
 ```
 

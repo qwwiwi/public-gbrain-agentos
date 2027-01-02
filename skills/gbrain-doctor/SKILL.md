@@ -11,7 +11,7 @@ JSON-RPC и проверяет локальные hooks/webhooks/repo/skill inst
 безопасен для вставки в чат.
 
 Это НЕ серверный VPS-доктор (`scripts/gbrain_doctor.py` в корне репо инспектит установку на
-хосте; на сервере он запускается так: `sudo /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/gbrain_doctor.py`).
+хосте; на сервере он запускается так: `sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/gbrain_doctor.py`).
 Этот скилл смотрит со стороны агента наружу.
 
 ## When to Use
