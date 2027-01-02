@@ -62,6 +62,11 @@ add_missing() {
   printf '%s=%s\n' "$2" "$3" >> "$1"
 }
 
+# The version of the code in a folder; empty when it has no VERSION file.
+code_version() {
+  if [ -r "$1/VERSION" ]; then head -n 1 "$1/VERSION"; fi
+}
+
 # save_env FILE OWNER KEY=VALUE...: add the missing keys to a private copy next
 # to FILE, then rename it over FILE: nobody ever sees half a file.
 save_env() (
@@ -145,6 +150,10 @@ keep_saved saved_env "$ETC_DIR/secrets.env" \
 : "${DOMAIN:=}"
 : "${ACME_EMAIL:=}"
 
+# Not named VERSION: /etc/os-release sets that one to the Ubuntu version.
+new_version="$(code_version "$REPO_ROOT")"
+old_version="$(code_version "$INSTALL_DIR")"
+log "gbrain ${new_version:-unknown} (on this server now: ${old_version:-none, or older than 0.2.0})"
 log "INSTALL_DIR=$INSTALL_DIR SERVICE_USER=$SERVICE_USER"
 log "PG_DATABASE=$PG_DATABASE PG_USER=$PG_USER"
 log "DOMAIN=${DOMAIN:-<unset>}"
@@ -688,15 +697,17 @@ log "admin token written to $ADMIN_TOKEN_FILE. Read: sudo cat $ADMIN_TOKEN_FILE"
 cat <<EOF
 
 Next steps:
-  1. Verify services are listening:  ss -tlnp | grep -E '876[678]'
+  1. Verify services are listening:  ss -tlnp | grep -E '876[5-9]'
   2. Issue per-agent tokens:         $INSTALL_DIR/.venv/bin/python $INSTALL_DIR/scripts/issue-agent-token.py --agent <name> --scopes '20-daily,30-decisions,50-external,50-knowledge,70-runbooks,80-error-patterns,90-inbox'
      Scopes are vault folders. Recall only: --scopes '' --read-scopes '*'
   3. Point your local agents at:     https://<domain>/{memory,recall,swarm}/mcp
      Without a domain:               http://127.0.0.1:8765/{memory,recall,swarm}/mcp
      (from another computer keep open: ssh -N -L 8765:127.0.0.1:8765 <user>@<server>)
-  4. Set up the inbox-agent locally: bash $INSTALL_DIR/scripts/install-local.sh
+  4. Set up the inbox-agent:         bash scripts/install-local.sh
+     (on your own computer, in your copy of this repository)
   5. Review $ETC_DIR/secrets.env and add provider API keys you want available.
 
+Version: ${new_version:-unknown} (cat $INSTALL_DIR/VERSION)
 Logs:    journalctl -u gbrain-memory-mcp -f
 Vault:   $VAULT_ROOT
 Secrets: $INSTALL_DIR/secrets/ (mode 0600)

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gbrain"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Self-hosted MCP-native second brain with hybrid recall and inter-agent triggers."
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -46,6 +46,10 @@ gbrain-swarm-mcp = "services.swarm_mcp.server:main"
 gbrain-swarm-worker = "services.swarm_mcp.worker:main"
 gbrain-ingest-worker = "services.ingest_worker.worker:main"
 gbrain-doctor = "scripts.gbrain_doctor:main"
+
+# The one place with the version number is the file VERSION.
+[tool.setuptools.dynamic]
+version = { file = ["VERSION"] }
 
 [tool.setuptools.packages.find]
 where = ["."]

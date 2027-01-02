@@ -4,6 +4,7 @@
   <img src="docs/images/banner-light.png" width="100%" alt="Баннер проекта: слово «gbrain»">
 </picture>
 
+[![Последний выпуск](https://img.shields.io/github/v/release/qwwiwi/public-gbrain-agentos?style=flat-square&label=release&labelColor=1A1B18&color=696A61)](https://github.com/qwwiwi/public-gbrain-agentos/releases)
 [![Лицензия: Apache 2.0](https://img.shields.io/badge/license-Apache_2.0-696A61?style=flat-square&labelColor=1A1B18)](LICENSE)
 [![Протокол: MCP](https://img.shields.io/badge/protocol-MCP-696A61?style=flat-square&labelColor=1A1B18)](https://modelcontextprotocol.io)
 [![Хранение: Postgres + pgvector](https://img.shields.io/badge/storage-Postgres_%2B_pgvector-696A61?style=flat-square&labelColor=1A1B18)](migrations/001_initial_schema.sql)
@@ -126,6 +127,18 @@ claude
 - **По желанию:** ключи Groq, Loore, SocialData и Perplexity для дополнительных навыков, у каждого свой тариф.
 
 Полный список – в [обзоре](docs/overview.md#требования).
+
+## Версии и обновления
+
+Какая версия стоит, покажет команда на сервере:
+
+```bash
+cat /opt/gbrain/VERSION
+```
+
+Такого файла нет – значит, ты ставил gbrain до версии 0.2.0, когда номеров ещё не было. Обновиться можно и с неё: [как обновить gbrain](docs/upgrading.md).
+
+Что изменилось в каждой версии – в [списке изменений](CHANGELOG.md) (на английском). Номер начинается с нуля: проект ещё меняется, и после обновления иногда нужно что-то сделать самому. Что именно, написано в списке.
 
 ## Куда дальше
 
