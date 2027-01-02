@@ -69,7 +69,7 @@ related: []
 
 ## Adding new folders
 
-The list of folders is fixed in the code. A new top-level folder needs a change in `services/shared/path_guard.py` (`ALLOWED_SCOPES`) and in this table, and a note type with its own weight needs a line in `services/recall_mcp/source_weights.py`.
+The list of folders is fixed in the code. A new top-level folder needs a change in `services/memory_mcp/path_guard.py` (`ALLOWED_SCOPES`) and in this table, and a note type with its own weight needs a line in `services/recall_mcp/source_weights.py`.
 
 ## Git workflow
 
