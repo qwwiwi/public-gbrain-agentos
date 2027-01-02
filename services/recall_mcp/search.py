@@ -552,7 +552,7 @@ def register_tools(
             all_links.extend(find_wikilinks(r["snippet"]))
 
         if all_links:
-            adjacent = await expand_links(pool, all_links, existing_ids)
+            adjacent = await expand_links(pool, all_links, existing_ids, scopes)
             results.extend(adjacent)
 
         # Clean internal fields

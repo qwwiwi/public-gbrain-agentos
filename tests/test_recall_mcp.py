@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+from datetime import datetime, timezone
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -469,6 +470,56 @@ def test_recall_cache_key_includes_source_types_sorted(
     # None must be encoded as the 5th element.
     assert keys[3][4] is None
     assert keys[0][4] == ("decision", "runbook")
+
+
+class _LinkedNotesPool:
+    """Search finds one note; that note links to notes in two other folders."""
+
+    async def fetch(self, query: str, *params: Any) -> list[Any]:
+        if "WHERE path = ANY" in query:
+            return [
+                {"id": 2, "path": "30-decisions/pay.md", "source_type": "decision",
+                 "scope": "30-decisions", "snippet": "salary table"},
+                {"id": 3, "path": "70-runbooks/restart.md", "source_type": "runbook",
+                 "scope": "70-runbooks", "snippet": "restart steps"},
+            ]
+        return [_row(
+            1, path="70-runbooks/a.md", source_type="runbook", scope="70-runbooks",
+            updated_at=datetime.now(timezone.utc),
+            content="see [[30-decisions/pay.md]] and [[70-runbooks/restart.md]]",
+        )]
+
+
+@pytest.mark.parametrize(
+    ("read_scopes", "asked", "found"),
+    [
+        (["70-runbooks"], None, {"70-runbooks/a.md", "70-runbooks/restart.md"}),
+        # Same cache key as the line above, so the answer has to be the same.
+        (["*"], ["70-runbooks"], {"70-runbooks/a.md", "70-runbooks/restart.md"}),
+        (["*"], None, {"70-runbooks/a.md", "70-runbooks/restart.md", "30-decisions/pay.md"}),
+    ],
+    ids=["one-folder-token", "one-folder-asked", "everything"],
+)
+def test_recall_follows_links_only_into_allowed_folders(
+    monkeypatch: pytest.MonkeyPatch,
+    read_scopes: list[str],
+    asked: list[str] | None,
+    found: set[str],
+) -> None:
+    from services.shared.auth import AgentContext
+
+    async def _fake_resolve(_var: Any, _pool: Any, **_kwargs: Any) -> AgentContext:
+        return AgentContext(agent="reader", write_scopes=[], read_scopes=read_scopes)
+
+    monkeypatch.setattr("services.recall_mcp.search.resolve_request_identity", _fake_resolve)
+    recorder = _ToolRecorder()
+    register_tools(
+        recorder, _LinkedNotesPool, _NoopEmbed, RecallCache, MagicMock, tool_set="all"
+    )
+
+    results = asyncio.run(recorder.registered["recall"]["fn"]("restart", scopes=asked))
+
+    assert {r["path"] for r in results} == found
 
 
 def test_recall_public_signature_unchanged() -> None:

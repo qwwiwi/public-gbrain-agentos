@@ -45,6 +45,7 @@ async def expand_links(
     pool: asyncpg.Pool,
     paths: list[str],
     existing_ids: set[int],
+    scopes: list[str],
     adj_boost: float = 0.5,
 ) -> list[dict[str, Any]]:
     """Expand wiki-link paths into document records with boosted score.
@@ -53,6 +54,8 @@ async def expand_links(
         pool: Asyncpg connection pool.
         paths: List of document paths to look up.
         existing_ids: Set of doc IDs already in results (to avoid duplicates).
+        scopes: Folders this search may read, or ["*"] for all. A link leading
+            anywhere else is skipped: the link must not widen the token.
         adj_boost: Score assigned to adjacent documents.
 
     Returns:
@@ -74,6 +77,8 @@ async def expand_links(
     results: list[dict[str, Any]] = []
     for row in rows:
         if row["id"] in existing_ids:
+            continue
+        if scopes != ["*"] and row["scope"] not in scopes:
             continue
         results.append({
             "path": row["path"],
