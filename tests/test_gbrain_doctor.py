@@ -335,27 +335,6 @@ async def test_check_mcp_livez_one_down():
 
 
 # ---------------------------------------------------------------------------
-# check_fastembed_cache
-# ---------------------------------------------------------------------------
-
-def test_check_fastembed_cache_missing_warns(monkeypatch, tmp_path):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    # Force Path.home() to use the env var via direct monkeypatch.
-    monkeypatch.setattr(doc.Path, "home", classmethod(lambda cls: tmp_path))
-    res = doc.check_fastembed_cache("intfloat/multilingual-e5-large")
-    assert res.status == "warn"
-
-
-def test_check_fastembed_cache_present_ok(monkeypatch, tmp_path):
-    cache = tmp_path / ".cache" / "fastembed" / "intfloat/multilingual-e5-large"
-    cache.mkdir(parents=True)
-    (cache / "model.onnx").write_bytes(b"\x00")
-    monkeypatch.setattr(doc.Path, "home", classmethod(lambda cls: tmp_path))
-    res = doc.check_fastembed_cache("intfloat/multilingual-e5-large")
-    assert res.status == "pass"
-
-
-# ---------------------------------------------------------------------------
 # check_cron
 # ---------------------------------------------------------------------------
 
@@ -368,46 +347,20 @@ def test_check_cron_all_present(monkeypatch):
 
 
 def test_check_cron_missing_warns(monkeypatch):
-    fake_proc = MagicMock(returncode=0, stdout="* * * * * gbrain-ingest-worker\n")
+    fake_proc = MagicMock(
+        returncode=0, stdout="* * * * * bash inbox-agent/scripts/compile.sh\n"
+    )
     monkeypatch.setattr(doc.shutil, "which", lambda _: "/usr/bin/crontab")
     monkeypatch.setattr(doc.subprocess, "run", lambda *a, **kw: fake_proc)
     res = doc.check_cron()
     assert res.status == "warn"
-    assert "daily-digest" in res.message or "compile" in res.message
+    assert "daily-digest" in res.message
 
 
 def test_check_cron_no_crontab_skip(monkeypatch):
     monkeypatch.setattr(doc.shutil, "which", lambda _: None)
     res = doc.check_cron()
     assert res.status == "skip"
-
-
-# ---------------------------------------------------------------------------
-# check_embedding_queue_depth
-# ---------------------------------------------------------------------------
-
-@pytest.mark.asyncio
-async def test_check_embedding_queue_low_ok():
-    conn = MagicMock()
-    conn.fetchval = AsyncMock(return_value=12)
-    res = await doc.check_embedding_queue_depth(conn)
-    assert res.status == "pass"
-
-
-@pytest.mark.asyncio
-async def test_check_embedding_queue_high_warn():
-    conn = MagicMock()
-    conn.fetchval = AsyncMock(return_value=500)
-    res = await doc.check_embedding_queue_depth(conn)
-    assert res.status == "warn"
-
-
-@pytest.mark.asyncio
-async def test_check_embedding_queue_huge_fail():
-    conn = MagicMock()
-    conn.fetchval = AsyncMock(return_value=5000)
-    res = await doc.check_embedding_queue_depth(conn)
-    assert res.status == "fail"
 
 
 # ---------------------------------------------------------------------------

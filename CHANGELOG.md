@@ -43,6 +43,7 @@ The first numbered release. Installs made before it have no `/opt/gbrain/VERSION
 
 ### Fixed
 
+- The server self-check (`sudo /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/gbrain_doctor.py`) no longer reports faults on a healthy server: it uses the services' settings and user, and it now sees a stuck search-index queue.
 - The installer works from start to end on a clean server, and a repeated run keeps the values in `.env` and `secrets.env`.
 - The search model is stored in the state folder of the services, not in the temporary folder.
 - One broken job no longer stops the indexing of all other notes.

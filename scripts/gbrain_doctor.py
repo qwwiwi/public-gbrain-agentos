@@ -3,7 +3,14 @@
 Single-file, stdlib-first (plus asyncpg + httpx already runtime deps).
 Runs 10 checks against the local install and reports pass/warn/fail.
 
-Required environment variables (typically loaded from /etc/gbrain/secrets.env):
+On an installed server run it with sudo:
+
+    sudo /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/gbrain_doctor.py
+
+It reads the settings the services use (the systemd unit and its
+``secrets.env``) and runs the checks as the service user. Without an installed
+unit it takes the settings from the environment:
+
     PG_HOST, PG_PORT, PG_DATABASE, PG_USER, PG_PASSWORD
     VAULT_ROOT (default /opt/gbrain/vault)
     FASTEMBED_MODEL (default intfloat/multilingual-e5-large)
@@ -12,7 +19,8 @@ Required environment variables (typically loaded from /etc/gbrain/secrets.env):
 Exit codes:
     0 — no fail-status checks (only pass/warn).
     1 — at least one fail-status check.
-    2 — invocation error (bad CLI flag, missing required env, malformed input).
+    2 — invocation error (bad CLI flag, missing required env, malformed input,
+        or a user other than root and the service user on an installed server).
 
 Safety:
     * --fix only applies whitelisted, non-destructive autofixes:
@@ -28,15 +36,18 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
+import pwd
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Iterable, Literal, Sequence
+from typing import Any, Awaitable, Callable, Iterable, Iterator, Literal, Sequence
 
 # These imports are runtime deps in pyproject.toml.
 import asyncpg
@@ -123,10 +134,162 @@ def _hash_token(raw: str, salt: str) -> str:
 def _expected_cron_entries() -> list[str]:
     """Canonical expected cron substrings (single source of truth)."""
     return [
-        "gbrain-ingest-worker",  # services.ingest_worker
         "inbox-agent/scripts/compile.sh",
         "inbox-agent/scripts/daily-digest.sh",
     ]
+
+
+# ---------------------------------------------------------------------------
+# The installed server
+# ---------------------------------------------------------------------------
+
+UNIT_DIR = Path("/etc/systemd/system")
+
+# Units that load the search model come first: only they name its folder.
+_UNITS = ("gbrain-recall-mcp", "gbrain-ingest-worker", "gbrain-memory-mcp")
+
+
+@dataclass
+class InstalledServer:
+    """What the systemd unit says about how the services run."""
+
+    user: str
+    install_dir: Path
+    env_file: Path
+    unit_env: dict[str, str]
+
+
+def _unquote(value: str) -> str:
+    """Drop one pair of quotes around a value."""
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    return value
+
+
+def _read_env_file(path: Path, *, dotenv: bool = False) -> dict[str, str]:
+    """Read ``KEY=value`` lines as data, never as shell code.
+
+    Args:
+        path: A systemd EnvironmentFile, or a ``.env`` file.
+        dotenv: Also allow ``export`` and trailing ``# comments``.
+
+    Returns:
+        The keys of the file; for a repeated key the last value.
+    """
+    values: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if dotenv:
+            line = line.removeprefix("export ").lstrip()
+        key, separator, value = line.partition("=")
+        if not separator or not key.isidentifier():
+            continue
+        value = value.strip()
+        if dotenv:
+            quote = value[:1]
+            if quote and quote in "\"'" and quote in value[1:]:
+                value = value[: value.index(quote, 1) + 1]
+            else:
+                value = value.split(" #", 1)[0].rstrip()
+        values[key] = _unquote(value)
+    return values
+
+
+def _installed_server() -> InstalledServer | None:
+    """Read the unit ``install.sh`` wrote; None on a machine without one."""
+    for name in _UNITS:
+        unit = UNIT_DIR / f"{name}.service"
+        if not unit.is_file():
+            continue
+        keys: dict[str, str] = {}
+        unit_env: dict[str, str] = {}
+        try:
+            lines = unit.read_text(encoding="utf-8").splitlines()
+        except PermissionError as exc:
+            raise RuntimeError(f"cannot read {unit}: run the doctor with sudo") from exc
+        for line in lines:
+            key, separator, value = line.strip().partition("=")
+            if not separator:
+                continue
+            if key == "Environment":
+                name_, _, setting = _unquote(value).partition("=")
+                unit_env[name_] = setting
+            else:
+                keys[key] = value
+        try:
+            return InstalledServer(
+                user=keys["User"],
+                install_dir=Path(keys["WorkingDirectory"]),
+                env_file=Path(keys["EnvironmentFile"].removeprefix("-")),
+                unit_env=unit_env,
+            )
+        except KeyError as exc:
+            raise RuntimeError(f"{unit} has no {exc.args[0]}= line: run scripts/install.sh") from exc
+    return None
+
+
+@contextlib.contextmanager
+def _as_user(account: pwd.struct_passwd) -> Iterator[None]:
+    """Run the block as ``account``, then become root again.
+
+    The saved user id stays 0, so that ``--fix`` can still restart services.
+    Programs started inside the block cannot get root back.
+    """
+    groups = os.getgroups()
+    os.initgroups(account.pw_name, account.pw_gid)
+    os.setresgid(account.pw_gid, account.pw_gid, 0)
+    os.setresuid(account.pw_uid, account.pw_uid, 0)
+    try:
+        yield
+    finally:
+        os.setresuid(0, 0, 0)
+        os.setresgid(0, 0, 0)
+        os.setgroups(groups)
+
+
+def _run_on_server(
+    server: InstalledServer, args: argparse.Namespace
+) -> list[CheckResult]:
+    """Run the checks with the settings and the user of the services.
+
+    Raises:
+        RuntimeError: For a wrong user, or when the install is incomplete.
+    """
+    try:
+        account = pwd.getpwnam(server.user)
+    except KeyError as exc:
+        raise RuntimeError(f"the service user {server.user} does not exist") from exc
+    sudo_command = (
+        f"sudo {server.install_dir}/.venv/bin/python "
+        f"{server.install_dir}/scripts/gbrain_doctor.py"
+    )
+    euid = os.geteuid()
+    if euid not in (0, account.pw_uid):
+        raise RuntimeError(f"the services run as {server.user}. Run: {sudo_command}")
+
+    secrets: dict[str, str] = {}
+    try:
+        secrets = _read_env_file(server.env_file)
+    except FileNotFoundError as exc:
+        raise RuntimeError(f"{server.env_file} is missing: run scripts/install.sh") from exc
+    except PermissionError:
+        if euid == 0:
+            raise RuntimeError(f"cannot read {server.env_file}") from None
+        args.secrets_hint = f"only root can read {server.env_file}. Run: {sudo_command}"
+    # As systemd: HOME is the user's, and the EnvironmentFile wins over Environment=.
+    os.environ["HOME"] = account.pw_dir
+    os.environ.update(server.unit_env)
+    os.environ.update(secrets)
+
+    with _as_user(account) if euid == 0 else contextlib.nullcontext():
+        # Read only now: the service user owns this file.
+        try:
+            saved = _read_env_file(server.install_dir / ".env", dotenv=True)
+        except OSError:
+            saved = {}
+        for key, value in saved.items():
+            os.environ.setdefault(key, value)
+        return asyncio.run(run_all_checks(args))
 
 
 # ---------------------------------------------------------------------------
@@ -234,28 +397,43 @@ async def check_agent_tokens(conn: asyncpg.Connection) -> CheckResult:
     )
 
 
+def _load_text(path: Path) -> str | Exception:
+    """The content of a file, or the reason it could not be read."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return exc
+
+
 async def check_bearer_mapping(
     conn: asyncpg.Connection,
     mcp_json_path: Path,
     token_hash_salt: str,
+    *,
+    required: bool = True,
+    content: str | Exception | None = None,
 ) -> CheckResult:
     """Map each Bearer in `~/.mcp.json` to an agent_tokens row.
 
     Output NEVER includes the raw token — only `_mask_token(...)` prefix and
     matched agent name (or `<unmatched>`).
     """
-    if not mcp_json_path.exists():
+    if content is None:
+        content = _load_text(mcp_json_path)
+    if isinstance(content, FileNotFoundError):
+        # A server needs no client file; only one named with --mcp-json does.
         return CheckResult(
             name="bearer_mapping",
-            status="warn",
+            status="warn" if required else "skip",
             message=f"{mcp_json_path} not found — skipping",
             remediation="Place a client `.mcp.json` here or pass --mcp-json PATH.",
         )
 
     try:
-        raw = mcp_json_path.read_text(encoding="utf-8")
-        parsed = json.loads(raw)
-    except (OSError, json.JSONDecodeError) as exc:
+        if isinstance(content, Exception):
+            raise content
+        parsed = json.loads(content)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return CheckResult(
             name="bearer_mapping",
             status="fail",
@@ -380,13 +558,15 @@ async def check_mcp_livez(
     # M8: materialize the sequence so re-iteration in the success message
     # always shows the real count.
     ports = tuple(ports)
+    # No service has a /livez page: a running one refuses the request without a
+    # token (401). 503: it could not reach the database to check one.
     failed: list[str] = []
     async with httpx.AsyncClient(timeout=2.0) as client:
         for port in ports:
             url = f"http://127.0.0.1:{port}/livez"
             try:
                 resp = await client.get(url)
-                if resp.status_code != 200:
+                if resp.status_code not in (200, 401):
                     failed.append(f"{port}:HTTP{resp.status_code}")
             except Exception as exc:  # noqa: BLE001
                 failed.append(f"{port}:{type(exc).__name__}")
@@ -427,39 +607,65 @@ async def check_mcp_livez(
     )
 
 
+def _fastembed_model(model_name: str) -> dict[str, Any] | None:
+    """What fastembed knows about a model: its source and files."""
+    from fastembed import TextEmbedding  # slow import, needed by one check
+
+    for model in TextEmbedding.list_supported_models():
+        if model["model"].lower() == model_name.lower():
+            return model
+    return None
+
+
 def check_fastembed_cache(model_name: str) -> CheckResult:
-    """Warn-only: probe ~/.cache/fastembed/<model>/ for at least one .onnx."""
-    cache_dir = Path.home() / ".cache" / "fastembed"
-    if not cache_dir.exists():
-        return CheckResult(
-            name="fastembed_cache",
-            status="warn",
-            message=f"{cache_dir} missing; first call will download {model_name}",
-        )
-    # Best-effort: scan for any subdir matching the safe model slug.
-    safe_slug = model_name.replace("/", "_")
-    candidates = [
-        cache_dir / model_name,
-        cache_dir / safe_slug,
-    ]
-    for cand in candidates:
-        if cand.exists():
-            onnx = list(cand.glob("**/*.onnx"))
-            if onnx:
+    """Warn-only: the model is where fastembed, as the services run it, looks."""
+    # fastembed's own rule; the units set FASTEMBED_CACHE_PATH.
+    cache_dir = Path(
+        os.environ.get("FASTEMBED_CACHE_PATH")
+        or Path(tempfile.gettempdir()) / "fastembed_cache"
+    )
+    try:
+        model = _fastembed_model(model_name)
+        if model is None:
+            return CheckResult(
+                name="fastembed_cache",
+                status="warn",
+                message=f"fastembed does not know the model {model_name}",
+                remediation="Check FASTEMBED_MODEL.",
+            )
+        files = [model["model_file"], *model.get("additional_files", [])]
+        # Downloaded from HuggingFace, or from the older archive.
+        folders = [cache_dir / f"fast-{model_name.split('/')[-1]}"]
+        source = model["sources"].get("hf")
+        if source:
+            snapshots = cache_dir / f"models--{source.replace('/', '--')}" / "snapshots"
+            folders.extend(snapshots.glob("*"))
+        for folder in folders:
+            if all((folder / name).is_file() for name in files):
                 return CheckResult(
                     name="fastembed_cache",
                     status="pass",
-                    message=f"{len(onnx)} onnx file(s) under {cand}",
+                    message=f"{model_name} is in {cache_dir}",
                 )
+    except Exception as exc:  # noqa: BLE001
+        return CheckResult(
+            name="fastembed_cache",
+            status="warn",
+            message=f"cannot look into {cache_dir}: {exc}",
+        )
     return CheckResult(
         name="fastembed_cache",
         status="warn",
-        message=f"no onnx artefacts under {cache_dir} for {model_name}",
+        message=f"{model_name} is not complete in {cache_dir}; first call will download it",
+        remediation="Run scripts/install.sh again: it downloads the model.",
     )
 
 
 def check_cron(expected: Iterable[str] | None = None) -> CheckResult:
-    """Warn-only: verify expected substrings appear in `crontab -l` output."""
+    """Warn-only: a crontab with some of the inbox-agent lines has them all.
+
+    The server itself runs on systemd and needs no cron.
+    """
     expected_list = list(expected or _expected_cron_entries())
     if not shutil.which("crontab"):
         return CheckResult(
@@ -477,14 +683,22 @@ def check_cron(expected: Iterable[str] | None = None) -> CheckResult:
             status="warn",
             message=f"crontab -l failed: {exc}",
         )
+    unused = CheckResult(
+        name="cron",
+        status="skip",
+        message="no inbox-agent lines here; a gbrain server needs no cron",
+    )
     if result.returncode != 0:
+        if "no crontab" in result.stderr.lower():
+            return unused
         return CheckResult(
             name="cron",
             status="warn",
-            message="no crontab for current user",
-            remediation="Run `crontab -e` and add gbrain ingest + inbox-agent entries.",
+            message=f"crontab -l failed: {result.stderr.strip()}",
         )
     missing = [pat for pat in expected_list if pat not in result.stdout]
+    if len(missing) == len(expected_list):
+        return unused
     if missing:
         return CheckResult(
             name="cron",
@@ -659,17 +873,51 @@ async def check_hmac_secret_health(
     )
 
 
+# A running worker finishes a job far more often than this.
+_QUEUE_STALL_SECONDS = 15 * 60
+
+_SQL_QUEUE = """
+    SELECT
+        count(*) FILTER (WHERE status = 'pending') AS pending,
+        count(*) FILTER (WHERE status = 'failed') AS failed,
+        EXTRACT(EPOCH FROM now() - min(created_at) FILTER (WHERE status = 'pending'))
+            AS oldest,
+        EXTRACT(EPOCH FROM now() - max(updated_at) FILTER (WHERE status <> 'pending'))
+            AS idle
+    FROM embedding_jobs
+"""
+
+
 async def check_embedding_queue_depth(conn: asyncpg.Connection) -> CheckResult:
-    """Warn-only: count pending embedding_jobs rows."""
+    """Fail on a stuck or huge queue of embedding_jobs, warn on failed jobs."""
     try:
-        depth = await conn.fetchval(
-            "SELECT count(*) FROM embedding_jobs WHERE processed_at IS NULL"
-        )
+        row = await conn.fetchrow(_SQL_QUEUE)
     except Exception as exc:  # noqa: BLE001
         return CheckResult(
             name="embedding_queue_depth",
-            status="warn",
+            status="fail",
             message=f"query failed: {exc}",
+            remediation="Run scripts/install.sh to apply migrations.",
+        )
+    depth, failed = row["pending"], row["failed"]
+    # Old jobs alone are a long import; nothing finished meanwhile is a stop.
+    stuck = (
+        depth
+        and row["oldest"] > _QUEUE_STALL_SECONDS
+        and (row["idle"] is None or row["idle"] > _QUEUE_STALL_SECONDS)
+    )
+    if stuck:
+        return CheckResult(
+            name="embedding_queue_depth",
+            status="fail",
+            message=(
+                f"pending={depth}, the oldest waits {int(row['oldest'] // 60)} min "
+                "and no job has finished lately"
+            ),
+            remediation=(
+                "sudo systemctl restart gbrain-ingest-worker; "
+                "then: journalctl -u gbrain-ingest-worker -n 100"
+            ),
         )
     if depth and depth > 1000:
         return CheckResult(
@@ -684,10 +932,17 @@ async def check_embedding_queue_depth(conn: asyncpg.Connection) -> CheckResult:
             status="warn",
             message=f"pending={depth} (>100)",
         )
+    if failed:
+        return CheckResult(
+            name="embedding_queue_depth",
+            status="warn",
+            message=f"pending={depth}, failed={failed} (retried every 10 min)",
+            remediation="journalctl -u gbrain-ingest-worker -n 100",
+        )
     return CheckResult(
         name="embedding_queue_depth",
         status="pass",
-        message=f"pending={depth or 0}",
+        message=f"pending={depth}",
     )
 
 
@@ -747,14 +1002,17 @@ async def run_all_checks(args: argparse.Namespace) -> list[CheckResult]:
                     conn,
                     Path(args.mcp_json).expanduser(),
                     os.environ.get("TOKEN_HASH_SALT", ""),
+                    required=getattr(args, "mcp_required", True),
+                    content=getattr(args, "mcp_content", None),
                 )
             )
-            results.append(
-                await check_hmac_secret_health(
-                    conn,
-                    os.environ.get("GBRAIN_HMAC_SECRETS_JSON"),
-                )
-            )
+            hmac_secrets = os.environ.get("GBRAIN_HMAC_SECRETS_JSON")
+            hint = getattr(args, "secrets_hint", None)
+            if hint and hmac_secrets is None:
+                # Comparing with secrets nobody showed us would only mislead.
+                results.append(CheckResult("hmac_secret_health", "skip", hint))
+            else:
+                results.append(await check_hmac_secret_health(conn, hmac_secrets))
         finally:
             # embedding queue is the last DB-touching check before close.
             try:
@@ -902,7 +1160,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mcp-json",
-        default=str(Path.home() / ".mcp.json"),
+        default=None,
         help="Path to a client .mcp.json (default: ~/.mcp.json).",
     )
     parser.add_argument(
@@ -924,8 +1182,16 @@ def main(argv: list[str] | None = None) -> int:
     """Entry point for `gbrain-doctor` console script."""
     parser = _build_parser()
     args = parser.parse_args(argv)
+    # Read the client file as the caller: ~ is theirs, not the service user's.
+    args.mcp_required = args.mcp_json is not None
+    args.mcp_json = args.mcp_json or str(Path.home() / ".mcp.json")
+    args.mcp_content = _load_text(Path(args.mcp_json).expanduser())
     try:
-        results = asyncio.run(run_all_checks(args))
+        server = _installed_server()
+        if server is None:
+            results = asyncio.run(run_all_checks(args))
+        else:
+            results = _run_on_server(server, args)
     except RuntimeError as exc:
         print(f"gbrain-doctor: config error: {exc}", file=sys.stderr)
         return 2

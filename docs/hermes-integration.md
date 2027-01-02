@@ -128,8 +128,8 @@ sudo systemctl restart gbrain-memory-mcp gbrain-recall-mcp gbrain-swarm-mcp
 Verify with the doctor:
 
 ```bash
-# The doctor reads the same environment as the services (secrets.env is root-only).
-sudo sh -c 'cd /opt/gbrain; while IFS= read -r line; do case $line in [A-Z]*=*) export "$line";; esac; done < /etc/gbrain/secrets.env; exec runuser -u gbrain -- .venv/bin/python scripts/gbrain_doctor.py'
+# The doctor reads the services' settings itself and runs its checks as their user.
+sudo /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/gbrain_doctor.py
 # expect: hmac_secret_health [PASS] 1 HMAC agent(s) healthy: ['hermes-agent']
 ```
 
@@ -325,7 +325,7 @@ is cut off until steps 2 and 3 are done. Pick a quiet moment.
 4. **Verify**:
 
    ```bash
-   sudo sh -c 'cd /opt/gbrain; while IFS= read -r line; do case $line in [A-Z]*=*) export "$line";; esac; done < /etc/gbrain/secrets.env; exec runuser -u gbrain -- .venv/bin/python scripts/gbrain_doctor.py' | grep hmac_secret_health
+   sudo /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/gbrain_doctor.py | grep hmac_secret_health
    ```
 
 If rotation must happen with **zero downtime**, fall back to Bearer

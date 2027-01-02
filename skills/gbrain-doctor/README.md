@@ -7,7 +7,7 @@ own install state.
 
 This is distinct from the server-side `scripts/gbrain_doctor.py` in the repo root, which inspects
 the gbrain install on the VPS host. The skill doctor looks at gbrain from the outside, the way an
-agent experiences it.
+agent experiences it. On the server, run that one with `sudo /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/gbrain_doctor.py`.
 
 ## Why it exists
 
