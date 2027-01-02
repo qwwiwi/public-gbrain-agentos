@@ -311,6 +311,11 @@ for hook in session-start-hook.sh stop-hook.sh precompact-hook.sh; do
     fi
 done
 
+# The Stop hook hides keys and passwords with it. Not a file to edit, so a
+# repeated run updates it.
+cp "${DISTRO_ROOT}/services/shared/redact.py" "${WORKSPACE}/hooks/redact.py"
+log "Copied: hooks/redact.py"
+
 # ============================================================
 # Step 7: Per-agent rc file with gbrain env (sourced before `claude`)
 # ============================================================
@@ -321,7 +326,7 @@ if [ ! -f "$AGENT_RC" ]; then
     chmod 600 "$AGENT_RC"
     cat > "$AGENT_RC" <<RC
 # ${AGENT_NAME} runtime env
-# Source this before launching Claude Code:  source ${AGENT_RC}
+# Source this before launching Claude Code:  source $(printf '%q' "$AGENT_RC")
 export AGENT_ID="${AGENT_ID}"
 export AGENT_WORKSPACE="${WORKSPACE}"
 export MCP_HOST="${MCP_HOST}"
@@ -428,6 +433,10 @@ echo ""
 
 FILE_COUNT=$(find "${WORKSPACE}" -type f | wc -l | tr -d ' ')
 echo "  ${FILE_COUNT} files in workspace"
+# The commands below are pasted into a shell: a home folder may have spaces.
+AGENT_RC_Q=$(printf '%q' "$AGENT_RC")
+WORKSPACE_Q=$(printf '%q' "$WORKSPACE")
+
 echo ""
 echo "  Next steps:"
 echo ""
@@ -438,7 +447,7 @@ echo "       - ${WORKSPACE}/core/USER.md (your profile)"
 echo "       - ${WORKSPACE}/tools/TOOLS.md (servers, services)"
 echo ""
 echo "    2. Verify gbrain connectivity:"
-echo "       source ${AGENT_RC}"
+echo "       source ${AGENT_RC_Q}"
 echo "       printf 'Authorization: Bearer %s\\n' \"\$AGENT_BEARER\" | curl -sS -H @- \\"
 echo "            -H \"Accept: application/json, text/event-stream\" \\"
 echo "            -H \"Content-Type: application/json\" \\"
@@ -446,15 +455,15 @@ echo "            -X POST \"\${MCP_HOST}/recall/mcp\" \\"
 echo "            --data '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}'"
 echo ""
 echo "    3. Launch agent (settings.json wires Stop/SessionStart/PreCompact hooks):"
-echo "       source ${AGENT_RC}"
-echo "       cd $(dirname "${WORKSPACE}") && claude --mcp-config .claude/.mcp.json"
+echo "       source ${AGENT_RC_Q}"
+echo "       cd $(printf '%q' "$(dirname "$WORKSPACE")") && claude --mcp-config .claude/.mcp.json"
 echo ""
 echo "    4. (Optional) Cron for memory rotation:"
 echo "       crontab -e"
-echo "       30 4 * * * AGENT_WORKSPACE=${WORKSPACE} bash ${WORKSPACE}/scripts/rotate-warm.sh"
-echo "       0  5 * * * AGENT_WORKSPACE=${WORKSPACE} bash ${WORKSPACE}/scripts/trim-hot.sh"
-echo "       0  6 * * * AGENT_WORKSPACE=${WORKSPACE} bash ${WORKSPACE}/scripts/compress-warm.sh"
-echo "       0 21 * * * AGENT_WORKSPACE=${WORKSPACE} bash ${WORKSPACE}/scripts/memory-rotate.sh"
+echo "       30 4 * * * AGENT_WORKSPACE=${WORKSPACE_Q} bash ${WORKSPACE_Q}/scripts/rotate-warm.sh"
+echo "       0  5 * * * AGENT_WORKSPACE=${WORKSPACE_Q} bash ${WORKSPACE_Q}/scripts/trim-hot.sh"
+echo "       0  6 * * * AGENT_WORKSPACE=${WORKSPACE_Q} bash ${WORKSPACE_Q}/scripts/compress-warm.sh"
+echo "       0 21 * * * AGENT_WORKSPACE=${WORKSPACE_Q} bash ${WORKSPACE_Q}/scripts/memory-rotate.sh"
 echo ""
 echo "    5. (Optional) Add more agents:"
 echo "       bash install.sh   # run again with a different agent name"

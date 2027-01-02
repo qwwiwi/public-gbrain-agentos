@@ -81,7 +81,7 @@ Copy the printed token into the installer prompt.
 |-- scripts/                   # memory-rotate, trim-hot, rotate-warm,
 |                              # compress-warm, gbrain-recall-on-start
 |-- hooks/                     # session-start, stop, precompact
-|-- logs/                      # hooks.log, verbose-YYYY-MM-DD.jsonl
+|-- logs/                      # hooks.log
 `-- skills/                    # links to the shared skills of this repo
 ```
 
@@ -118,8 +118,9 @@ On session start, `CLAUDE.md` loads `core/hot/handoff.md`; if
 `scripts/gbrain-recall-on-start.sh`, which posts a JSON-RPC `tools/call recall` to `${MCP_HOST}/recall/mcp` and
 prepends a `### YYYY-MM-DD HH:MM [gbrain-recall]` block to `core/hot/recent.md`.
 
-On each turn end, `Stop` hook appends the first 200 characters of the answer to `recent.md` and a
-full JSON envelope to `logs/verbose-YYYY-MM-DD.jsonl`.
+On each turn end, `Stop` hook appends the first 200 characters of the answer to `recent.md`. Keys and
+passwords in it are hidden first. To keep the whole event of every turn as well, add
+`export STOP_HOOK_VERBOSE=1` to `agent.env`: it goes to `logs/verbose-YYYY-MM-DD.jsonl`.
 
 Before Claude Code auto-compacts context, `PreCompact` hook snapshots
 `recent.md` to `core/hot/pre-compact/recent-<ts>.md`.
