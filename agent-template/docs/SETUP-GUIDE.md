@@ -4,8 +4,8 @@ Step-by-step setup for an agent workspace wired to a shared gbrain MCP server.
 
 This is the "client-side" of the public-gbrain-agentos distro. The "server-side"
 (memory MCP, recall MCP, swarm MCP, Postgres + pgvector, Caddy + TLS) is
-documented in [../docs/SERVER-SETUP.md](../docs/SERVER-SETUP.md) and installed
-via [../scripts/install-vps.sh](../scripts/install-vps.sh). You **must** have a
+documented in [docs/setup.md](../../docs/setup.md) and installed
+via [scripts/install-vps.sh](../../scripts/install-vps.sh). You **must** have a
 running gbrain server (or know its `MCP_HOST` URL and have a Bearer token for
 your agent) before running `install.sh` here.
 
@@ -28,7 +28,7 @@ shared brain on each session start.
 - gbrain server already deployed and reachable. You need:
   - `MCP_HOST` URL (e.g. `https://mcp.example.com`, or `http://127.0.0.1:8765` through an SSH tunnel)
   - Agent bearer token issued by
-    [`../scripts/issue-agent-token.py`](../scripts/issue-agent-token.py) on the
+    [`scripts/issue-agent-token.py`](../../scripts/issue-agent-token.py) on the
     gbrain VPS
 - (Optional) `gh` CLI authorized if you plan to use GitHub workflows
 
@@ -74,7 +74,7 @@ Copy the printed token into the installer prompt.
 |   |-- warm/decisions.md      # last 14d decisions (auto-rotated)
 |   `-- hot/
 |       |-- recent.md          # 24h rolling journal (Stop hook appends)
-|       |-- handoff.md         # last-N entries used by SessionStart
+|       |-- handoff.md         # loaded at every start; you or the agent write it
 |       |-- archive/           # old recent.md slices
 |       `-- pre-compact/       # PreCompact snapshots (rotated)
 |-- tools/TOOLS.md             # infra map
@@ -82,11 +82,11 @@ Copy the printed token into the installer prompt.
 |                              # compress-warm, gbrain-recall-on-start
 |-- hooks/                     # session-start, stop, precompact
 |-- logs/                      # hooks.log, verbose-YYYY-MM-DD.jsonl
-`-- skills/                    # symlink to ../skills/ (shared bundle)
+`-- skills/                    # links to the shared skills of this repo
 ```
 
-`~/.claude/CLAUDE.md` and `~/.claude/rules/{bash,python,typescript}.md` are
-created globally on first run.
+`~/.claude/CLAUDE.md` is created on the first run if you do not have one; an
+existing file is left as it is.
 
 ## Verifying gbrain connectivity
 
@@ -100,22 +100,25 @@ printf 'Authorization: Bearer %s\n' "$AGENT_BEARER" | curl -sS -H @- \
      --data '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
 
-Expected: JSON-RPC response listing `recall`, `get`, `related`, `recent`,
-`stats` (the recall MCP tools).
+Expected: JSON-RPC response listing `recall`, `get`, `related`, `recent`
+(with `GBRAIN_TOOLS=all` on the server also `stats` and `reindex_check`).
 
 ## Launching the agent
 
 ```bash
 source ~/.claude-lab/<agent-id>/.claude/agent.env
-claude --project ~/.claude-lab/<agent-id>/.claude
+cd ~/.claude-lab/<agent-id> && claude --mcp-config .claude/.mcp.json
 ```
 
-On session start, the `SessionStart` hook reads `core/hot/handoff.md`, and if
-`MCP_HOST` / `AGENT_BEARER` are set, runs `scripts/gbrain-recall-on-start.sh`
-which posts a JSON-RPC `tools/call recall` to `${MCP_HOST}/recall/mcp` and
+Start it from the folder **above** `.claude`: that is how Claude Code finds
+`settings.json` with the hooks.
+
+On session start, `CLAUDE.md` loads `core/hot/handoff.md`; if
+`MCP_HOST` / `AGENT_BEARER` are set, the `SessionStart` hook runs
+`scripts/gbrain-recall-on-start.sh`, which posts a JSON-RPC `tools/call recall` to `${MCP_HOST}/recall/mcp` and
 prepends a `### YYYY-MM-DD HH:MM [gbrain-recall]` block to `core/hot/recent.md`.
 
-On each turn end, `Stop` hook appends a 200-char snippet to `recent.md` and a
+On each turn end, `Stop` hook appends the first 200 characters of the answer to `recent.md` and a
 full JSON envelope to `logs/verbose-YYYY-MM-DD.jsonl`.
 
 Before Claude Code auto-compacts context, `PreCompact` hook snapshots
@@ -148,7 +151,7 @@ Re-run `install.sh` with a different agent name. Each agent gets its own
 
 1. **Standalone:** run `install.sh` to create a fresh
    `~/.claude-lab/<agent-id>/.claude/` workspace and point Claude Code at it
-   via `claude --project ...`.
+   with the command above.
 2. **Inside an existing repo:** copy `templates/mcp.json.template`,
    `templates/settings.json.template`, `scripts/`, `hooks/` into the repo's
    `.claude/` directory and render placeholders manually. The hooks tolerate
@@ -162,9 +165,10 @@ in `Authorization` header, JSON-RPC 2.0 in the body.
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | `gbrain-recall-on-start.sh` logs "MCP_HOST or AGENT_BEARER unset" | shell didn't `source agent.env` | `source ~/.claude-lab/<agent-id>/.claude/agent.env` before `claude` |
-| recall returns `403` | token has no `90-inbox` (or relevant) scope, or wrong agent | re-issue with `issue-agent-token.py --scopes ...` |
+| recall answers `401` | wrong or revoked token | put the right one into `.mcp.json` and `agent.env`, or issue a new one with `issue-agent-token.py` |
+| recall never shows notes of some folder | the token may not read that folder | re-issue with `issue-agent-token.py --scopes ...` |
 | recall returns empty results | gbrain DB has no notes yet | use `create_decision_note` first, or backfill from existing decisions.md |
-| `Stop` hook never fires | `settings.json` not picked up | confirm `claude --project` points at the workspace dir that contains `settings.json` |
+| `Stop` hook never fires | `settings.json` not picked up | start `claude` from `~/.claude-lab/<agent-id>`, the folder above `.claude` |
 | `trim-hot.sh` skips silently | HOT < 10KB | by design; only compresses once the file grows |
 
 ## Where to look next

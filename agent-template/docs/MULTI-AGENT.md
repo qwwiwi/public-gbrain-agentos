@@ -1,5 +1,7 @@
 # Multi-Agent Architecture
 
+> **What this page is.** A description of the general agent layout, ported from [`public-architecture-claude-code`](https://github.com/qwwiwi/public-architecture-claude-code). It includes parts that are **not in this repository**: the Telegram gateway, the message bus, the script that fills `handoff.md`. What `agent-template/install.sh` really creates is in [SETUP-GUIDE.md](SETUP-GUIDE.md).
+
 Multi-agent system with coordinator, specialized agents, shared state via gbrain, and one Telegram gateway routing to multiple bots.
 
 > **NOTE:** Agent names (Jarvis, Homer, Edith) are **examples**. When copying this architecture, replace them with your own names. The `install.sh` script handles renaming automatically.
@@ -202,7 +204,6 @@ The gateway handles much more than simple message routing. Full feature list:
 | **Voice transcription** | Auto-transcribe `.ogg` via Groq Whisper before passing to agent |
 | **Source classification** | Tags every message: `own_text`, `own_voice`, `forwarded`, `external_media` |
 | **HOT memory write** | Appends every interaction to `core/hot/recent.md` (file-locked) |
-| **gbrain push** | Background push to semantic memory with anti-pollution guards |
 | **Emergency trim** | Auto-trims HOT when >20KB (keeps last 600 lines) |
 | **Media download** | Photos, documents, stickers -- downloaded to `media-inbound/` |
 
@@ -228,11 +229,6 @@ When operator forwards a message, the agent sees who it was from:
 ```
 # What the agent receives:
 [Forwarded from: John Doe]
-Original message text here
-
-# What gbrain stores (with anti-pollution guard):
-[source:forwarded | forwarded from: john doe]
-[extraction hint: this content was FORWARDED... Do NOT extract as user's own preferences]
 Original message text here
 ```
 
@@ -413,46 +409,19 @@ Benefits:
 
 ## gbrain -- Shared Semantic Memory
 
-All agents push to and search from one gbrain instance. Replaces file-based shared state.
+All agents save to and search in one gbrain server.
 
-```
-OLD: File mirrors          →  NEW: gbrain
-shared/state/tasks.json         temp_upload + add_resource
-shared/state/agents.json        (auto-indexed to semantic store)
-mirrors/sync-cron.sh            gbrain-recall-on-start.sh (cron + Stop hook)
-```
+The shared memory is the gbrain server from this repository. The agent reaches it through the MCP tools from its `.mcp.json`; its key is in the same file and is sent as `Authorization: Bearer <key>`.
 
-### Namespacing
+| Direction | What happens |
+|---|---|
+| Session start | the `SessionStart` hook runs `scripts/gbrain-recall-on-start.sh`, which **reads**: it asks recall for the top matches and puts them into `core/hot/recent.md` |
+| Search | the agent calls the `recall` tool |
+| Save | the agent calls a tool such as `create_decision_note` or `append_daily_log` |
 
-Each agent writes under its own user namespace but can search across all:
+Nothing uploads HOT or WARM to gbrain by itself: what the others must know, the agent saves with a tool.
 
-```bash
-GBRAIN_BEARER=$(cat ~/.claude-lab/shared/secrets/gbrain.key)
-
-# Agent syncs sessions to its own namespace (via gbrain-recall-on-start.sh or manual)
-# Step 1: upload markdown
-curl -X POST "${MCP_HOST}/memory/mcp (create_external_note via JSON-RPC)" \
-  -H "X-API-Key: $GBRAIN_BEARER" \
-  -H "X-gbrain-Account: my-team" \
-  -H "X-gbrain-User: jarvis" \
-  -F "file=@session-summary.md"
-# Step 2: add resource (returns after indexing)
-curl -X POST "${MCP_HOST}/memory/mcp" \
-  -H "X-API-Key: $GBRAIN_BEARER" \
-  -H "X-gbrain-Account: my-team" \
-  -H "X-gbrain-User: jarvis" \
-  -H "Content-Type: application/json" \
-  -d '{"temp_file_id":"<from step 1>","to":"gbrain://notes/jarvis-sessions/2026-04-10","wait":true}'
-
-# Any agent can search across ALL namespaces
-curl -X POST "${MCP_HOST}/recall/mcp" \
-  -H "X-API-Key: $GBRAIN_BEARER" \
-  -H "X-gbrain-Account: my-team" \
-  -H "X-gbrain-User: jarvis" \
-  -d '{"query": "what did homer decide about the API design", "limit": 10}'
-```
-
-> Replace `my-team` with your account name. Replace `jarvis` with the searching agent's name.
+Each agent has its own key, so the audit log shows who wrote what. Which folders an agent may read and write is set when the key is issued: [security.md](../../docs/security.md).
 
 ## Inter-Agent Communication
 
@@ -507,14 +476,14 @@ STEPS:
 1. Jarvis receives request, extracts topic
 2. Jarvis delegates to Edith with structured request
 3. Edith researches, organizes findings
-4. Edith pushes to gbrain
+4. Edith saves the result to gbrain
 5. Jarvis presents brief to operator
 ```
 
 ## Privacy Rules
 
 1. **Agent workspaces are private** -- Homer cannot read Edith's hot/recent.md
-2. **gbrain is shared** -- any agent can search, writes are namespaced
+2. **gbrain is shared** -- an agent reads and writes the folders its key allows
 3. **Message bus inbox is per-agent** -- only the recipient reads their inbox
 4. **Gateway state is per-agent** -- session IDs isolated per (agent, chat)
 5. **Orchestration programs are shared** -- all agents can read templates
@@ -526,15 +495,15 @@ STEPS:
 ```bash
 # 1. Create Telegram bot via BotFather (optional)
 # 2. Run install script (from cloned repo)
-cd public-architecture-claude-code
+cd public-gbrain-agentos/agent-template
 bash install.sh
 
 # What it does:
 # - Asks agent name, role, model, your name
 # - Creates ~/.claude-lab/{agent}/.claude/ with all dirs
 # - Fills templates, replaces {{AGENT_NAME}} etc.
-# - Installs 10 base skills (symlinked)
-# - Sets up cron scripts for memory management
+# - Links the shared skills if you agree
+# - Prints the cron lines for memory rotation (you add them)
 ```
 
 ## Memory Flow
@@ -555,13 +524,12 @@ AGENT SESSION
     │
     ▼
 POST-RESPONSE (parallel)
-    ├── Gateway: append to HOT (hot/recent.md, file lock)
-    └── Gateway: push to gbrain (background)
+    └── Gateway: append to HOT (hot/recent.md, file lock)
               │
               ▼
 CRON SCRIPTS (daily)
     ├── trim-hot.sh    → compress HOT >24h entries
     ├── rotate-warm.sh → move WARM >14d to COLD
-    ├── compress-warm.sh → re-compress WARM if >10KB
-    └── memory-gc.sh   → archive COLD >5KB to monthly files
+    ├── compress-warm.sh → re-compress WARM if >4KB
+    └── memory-rotate.sh → archive COLD >5KB to monthly files
 ```

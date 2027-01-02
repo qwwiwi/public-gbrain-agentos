@@ -18,12 +18,13 @@ Cost legend used throughout:
 
 ## Database
 
-**Recommended:** [Postgres 16](https://www.postgresql.org/docs/16/) with [Alembic](https://alembic.sqlalchemy.org/en/latest/) for schema management — mature, predictable, runs anywhere; Alembic if you live in Python.
+**Recommended:** [Postgres 16](https://www.postgresql.org/docs/16/) with plain SQL files for the schema (this repo: `migrations/*.sql`, applied by `scripts/migrate.sh`) — mature, predictable, runs anywhere.
 
 | Component  | Alternative          | Cost              | Notes                                  |
 |------------|----------------------|-------------------|----------------------------------------|
 | Postgres   | [Supabase](https://supabase.com/docs) | Free tier + paid | Managed Postgres with auth + storage.  |
 | Postgres   | [Neon](https://neon.tech/docs)        | Free tier + paid | Serverless branches, cold-start cost.  |
+| Schema mgmt| [Alembic](https://alembic.sqlalchemy.org/en/latest/) | Free       | If your schema lives in Python models. |
 | Schema mgmt| [Atlas](https://atlasgo.io/docs)      | Free              | Language-agnostic migrations.          |
 
 Pick self-hosted Postgres if you already have a Linux VM and want zero vendor
@@ -35,9 +36,9 @@ mercy. Neon's serverless model adds cold-start latency on idle databases —
 fine for dashboards, painful for chat workloads.
 
 ```bash
-# Self-host on Ubuntu 22.04
+# scripts/install.sh does this for you (it adds the apt.postgresql.org repository first)
 sudo apt install postgresql-16 postgresql-16-pgvector
-sudo -u postgres createdb agentos
+sudo -u postgres createdb gbrain
 ```
 
 ## Vector Search
@@ -59,7 +60,7 @@ Choose them only if you have already proven you need them.
 
 ```sql
 CREATE EXTENSION vector;
-CREATE INDEX ON notes USING ivfflat (embedding vector_cosine_ops);
+CREATE INDEX ON notes USING hnsw (embedding vector_cosine_ops);
 SELECT id FROM notes ORDER BY embedding <=> $1 LIMIT 5;
 ```
 
@@ -74,8 +75,8 @@ SELECT id FROM notes ORDER BY embedding <=> $1 LIMIT 5;
 | Embeddings | [Voyage AI](https://docs.voyageai.com/)           | Paid, ~$0.05 per million tokens | Domain-specific embed families.     |
 
 FastEmbed runs the embedding model in-process on CPU using ONNX runtime — no
-external API, no rate limits, no per-token bill. It uses well-known open models
-(`bge-small-en-v1.5`, `multilingual-e5-large`) that are competitive for retrieval
+external API, no rate limits, no per-token bill. This repo uses
+`multilingual-e5-large` (1024 dimensions, about 2 GB), one of the open models that are competitive for retrieval
 within a small corpus (< 1M chunks). Pick a paid API when you have a polyglot
 corpus and want best-in-class multilingual recall (Cohere), or when you have a
 specific vertical and Voyage has a tuned model for it. Costs at "writing time"
@@ -84,6 +85,7 @@ re-check before committing.
 
 ```bash
 python3 -m venv /tmp/fastembed-try && /tmp/fastembed-try/bin/pip install fastembed
+# a small model, just to see it work
 /tmp/fastembed-try/bin/python -c "from fastembed import TextEmbedding; \
   m = TextEmbedding('BAAI/bge-small-en-v1.5'); \
   print(next(m.embed(['hello world']))[:5])"
@@ -183,7 +185,7 @@ restic -r b2:mybucket:/brain forget --keep-daily 7 --keep-weekly 4
 
 | Component | Recommended                                          | Alternative                                                       | Cost | Notes                                 |
 |-----------|------------------------------------------------------|-------------------------------------------------------------------|------|---------------------------------------|
-| Bot API   | [aiogram 3](https://docs.aiogram.dev/)               | [python-telegram-bot](https://docs.python-telegram-bot.org/)      | Free | Simple, official Bot API surface.     |
+| Bot API   | [python-telegram-bot](https://docs.python-telegram-bot.org/) | [aiogram 3](https://docs.aiogram.dev/)                    | Free | Simple, official Bot API surface.     |
 | MTProto   | [Telethon](https://docs.telethon.dev/en/stable/)     | [Pyrogram](https://docs.pyrogram.org/)                            | Free | Full user account, reads any chat.    |
 
 Two completely different paths. **Bot API** (via `api.telegram.org`) is the
@@ -214,15 +216,12 @@ client.start()
 | Skill spec  | [Claude skill format](https://docs.anthropic.com/)     | Custom YAML schema       | Free | Folder + `SKILL.md` + scripts.         |
 
 The `skills/` directory in this repo is the canonical bundle: each subfolder
-has a `SKILL.md` describing trigger phrases and inputs, plus a `scripts/`
-directory with executable helpers. To extend, fork the repo and either edit a
-skill in-place or copy one as a template and rename. Skills are designed to be
-swappable: replace the embedding skill with one that calls Cohere instead of
-FastEmbed, and the rest of the system keeps working as long as the interface
-contract (input args, output schema) is preserved.
+has a `SKILL.md` describing trigger phrases and inputs, and some have
+executable helpers. To extend, fork the repo and either edit a
+skill in-place or copy one as a template and rename.
 
 ```bash
-cp -r skills/example skills/my-new-skill
+cp -r skills/markdown-new skills/my-new-skill
 $EDITOR skills/my-new-skill/SKILL.md
 ```
 
@@ -271,14 +270,14 @@ than the difference.
 
 | Concern          | Pick                              |
 |------------------|-----------------------------------|
-| OS               | Ubuntu 22.04 LTS on a $20/mo VM   |
+| OS               | Ubuntu 22.04 or 24.04 LTS, 4 vCPU, 8 GB |
 | Database         | Postgres 16 + pgvector            |
-| Embeddings       | FastEmbed (`bge-small-en-v1.5`)   |
+| Embeddings       | FastEmbed (`multilingual-e5-large`) |
 | LLM              | Anthropic Claude API              |
 | Reverse proxy    | Caddy                             |
 | Supervisor       | systemd                           |
 | Backup           | restic to Backblaze B2            |
-| Telegram         | Bot API via aiogram first; add Telethon later if you want passive ingestion |
+| Telegram         | Bot API via python-telegram-bot first; add Telethon later if you want passive ingestion |
 | Metrics          | Skip until you need it            |
 
 This is the boring stack. None of it is fashionable. All of it has been in

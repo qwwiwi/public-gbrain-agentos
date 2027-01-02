@@ -124,18 +124,18 @@ worker помечает outbox: status=acked, цикл закрыт
 
 ```python
 result = mcp__gbrain-swarm__notify(
-    to_agent="orion",  # canonical agent id, без префиксов sa-/agent-
+    to_agent="bob",  # canonical agent id, без префиксов sa-/agent-
     payload={
         "type": "task_assigned",   # или ping, content_request, escalation, etc
         "task_id": 42,
         "title": "Напиши пост про X",
-        "from_agent": "nova",
+        "from_agent": "alice",
         "priority": "high",
     },
     max_attempts=5,  # default
-    task_id=None,    # auto-generated если не передан
+    task_id=None,    # auto-generated если не передан; свой – до 128 знаков
 )
-# returns: {"task_id": "nova::orion::abc123", "status": "pending"}
+# returns: {"task_id": "alice::bob::abc123", "status": "pending"}
 ```
 
 ### Что worker делает дальше
@@ -145,12 +145,12 @@ result = mcp__gbrain-swarm__notify(
 ### Debugging доставки
 
 ```python
-delivery = mcp__gbrain-swarm__get_delivery(task_id="nova::orion::abc123")
+delivery = mcp__gbrain-swarm__get_delivery(task_id="alice::bob::abc123")
 # returns:
 # {
 #   "task_id": "...",
-#   "from_agent": "nova",
-#   "to_agent": "orion",
+#   "from_agent": "alice",
+#   "to_agent": "bob",
 #   "status": "pending" | "acked" | "failed",
 #   "attempts": 3,
 #   "max_attempts": 5,

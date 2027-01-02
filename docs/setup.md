@@ -41,7 +41,7 @@ You should see `Ubuntu 22.04` or `Ubuntu 24.04`. Anything else — stop: the ins
 ssh <USER>@<VPS_IP> "sudo apt-get update && sudo apt-get install -y rsync"
 ```
 
-Then, from your local machine:
+Then, from your local machine. Not `root`? Add `--rsync-path='sudo rsync'` after `-avz`: `/opt` belongs to `root`, and the line works when `sudo` on the server asks no password.
 
 ```bash
 rsync -avz \
@@ -111,7 +111,7 @@ journalctl -u <service-name> -n 100 --no-pager
 The most common causes:
 
 - **Postgres not ready when service started** — `systemctl restart <service>` once Postgres is up.
-- **Port already in use** — another service grabbed 8766/7/8. Find it: `ss -tlnp | grep 876`.
+- **Port already in use** — another service grabbed 8765–8768. Find it: `ss -tlnp | grep 876`.
 - **Permission denied on vault** — the `gbrain` user must own the vault: `sudo chown -R gbrain:gbrain /opt/gbrain/vault`.
 
 ---
@@ -165,6 +165,8 @@ If you have a domain (e.g. `mcp.example.com`) with an A record pointing at `<VPS
 
 ```
 mcp.example.com {
+    tls you@example.com
+
     handle_path /memory/* {
         reverse_proxy 127.0.0.1:8767 {
             flush_interval -1
@@ -189,8 +191,12 @@ mcp.example.com {
             header_up Host {upstream_hostport}
         }
     }
+    handle {
+        respond "gbrain MCP gateway" 200
+    }
+
     log {
-        output file /var/log/caddy/mcp.access.log {
+        output file /var/log/caddy/gbrain.access.log {
             roll_size 50mb
             roll_keep 7
         }
@@ -322,7 +328,7 @@ crontab -l
 
 You should see two entries: `compile.sh` every 15 minutes and `daily-digest.sh` at 09:00 UTC.
 
-The compile job processes new raw forwards. The digest job sends yesterday's recap to Telegram.
+The compile job turns new raw files into structured notes in `${INBOX_AGENT_HOME}/compiled/` on your computer. The digest job sends a recap of the last 26 hours to Telegram.
 
 ---
 
@@ -357,15 +363,15 @@ cd ~/public-gbrain-agentos
 bash agent-template/install.sh
 ```
 
-The script is interactive. It will ask:
+The script is interactive. Press Enter to take the default. It asks about:
 
-- **agent id** — slug, lowercase, hyphenated (e.g. `coordinator-agent`, `coder-agent`). Becomes the workspace directory name and the `agent` row in `agent_tokens`.
-- **role description** — 1 line. E.g. "main coordinator and brainstorm partner".
-- **owner name** — your name. Goes into `core/USER.md` of the new workspace.
+- **Agent** – name, role, one-sentence description, character. The workspace folder (the *agent id*) is the name in lower case with hyphens: `Coder Agent` gives `coder-agent`, and that is the id to use when you issue the token. The script does not ask where to install.
+- **Models** – primary (`opus`), research, number of subagents. They are written into `core/AGENTS.md` as information; the model is chosen when you start `claude`.
+- **You** – name, form of address, time zone, languages, budget limit, GitHub name.
 - **MCP host** — your brain URL. `https://mcp.example.com` with a domain, otherwise `http://127.0.0.1:8765` with the SSH tunnel from Step 6 open (the script renders all three paths).
-- **agent bearer token** — leave blank for now. You will fill it in step 13.
-- **model** — `claude-sonnet-4.6` for most roles, `claude-opus-4.7` for a coordinator.
-- **install dir** — default `~/.claude-lab/<agent-id>`. Confirm.
+- **agent bearer token** — leave blank for now. The script writes `CHANGE_ME` in its place, you replace it in step 13.
+- **agent scopes** — the folders this agent will write to, the same list you give in step 12.
+- **skills** — whether to link the skills of this repository into the workspace.
 
 The script creates `~/.claude-lab/<agent-id>/.claude/` with the full skeleton: `CLAUDE.md`, `core/USER.md`, `core/rules.md`, `core/MEMORY.md`, `core/LEARNINGS.md`, `core/AGENTS.md`, `core/warm/decisions.md`, `core/hot/handoff.md`, `core/hot/recent.md`, `tools/TOOLS.md`, `settings.json`, plus `hooks/` (stop / session-start / pre-compact) and `scripts/` (memory rotation). All template files are rendered with your answers using a `sed_i` helper that works on both macOS and Linux.
 
@@ -410,20 +416,23 @@ The script prints the token **once**. Save it to your password manager. **Do not
 
 ## Step 13 (Path B only): wire the Bearer into `.mcp.json`
 
-Open `~/.claude-lab/<agent-id>/.claude/.mcp.json` and replace the `<AGENT_BEARER>` placeholder (left in by step 11) with the token from step 12. The file should end up looking like:
+The word `CHANGE_ME` (left by step 11) stands for the token in two files of `~/.claude-lab/<agent-id>/.claude/`: `.mcp.json` and `agent.env` (the start hook reads that one). Replace it in both with the token from step 12. `.mcp.json` should end up looking like:
 
 ```json
 {
   "mcpServers": {
     "gbrain-memory": {
+      "type": "http",
       "url": "https://mcp.example.com/memory/mcp",
       "headers": { "Authorization": "Bearer <actual-token>" }
     },
     "gbrain-recall": {
+      "type": "http",
       "url": "https://mcp.example.com/recall/mcp",
       "headers": { "Authorization": "Bearer <actual-token>" }
     },
     "gbrain-swarm": {
+      "type": "http",
       "url": "https://mcp.example.com/swarm/mcp",
       "headers": { "Authorization": "Bearer <actual-token>" }
     }
@@ -431,7 +440,7 @@ Open `~/.claude-lab/<agent-id>/.claude/.mcp.json` and replace the `<AGENT_BEARER
 }
 ```
 
-`chmod 600` the file.
+`chmod 600` both files.
 
 Add per-workspace memory-rotation crons (one set per agent — keep them on separate lines so a failure in one workspace does not bleed into another):
 
@@ -439,9 +448,10 @@ Add per-workspace memory-rotation crons (one set per agent — keep them on sepa
 WORKSPACE=~/.claude-lab/<agent-id>/.claude
 (crontab -l 2>/dev/null; cat <<EOF
 # memory rotation for <agent-id>
-0 * * * *  /bin/bash -lc "$WORKSPACE/scripts/trim-hot.sh         >> $WORKSPACE/logs/trim-hot.log 2>&1"
-30 3 * * * /bin/bash -lc "$WORKSPACE/scripts/rotate-warm.sh      >> $WORKSPACE/logs/rotate-warm.log 2>&1"
-0 4 * * 0  /bin/bash -lc "$WORKSPACE/scripts/compress-warm.sh    >> $WORKSPACE/logs/compress-warm.log 2>&1"
+30 4 * * * AGENT_WORKSPACE=$WORKSPACE bash $WORKSPACE/scripts/rotate-warm.sh
+0 5 * * * AGENT_WORKSPACE=$WORKSPACE bash $WORKSPACE/scripts/trim-hot.sh
+0 6 * * * AGENT_WORKSPACE=$WORKSPACE bash $WORKSPACE/scripts/compress-warm.sh
+0 21 * * * AGENT_WORKSPACE=$WORKSPACE bash $WORKSPACE/scripts/memory-rotate.sh
 EOF
 ) | crontab -
 
@@ -453,15 +463,17 @@ crontab -l | grep "<agent-id>"
 ## Step 14 (Path B only): verify the workspace launches and recalls
 
 ```bash
-claude --project ~/.claude-lab/<agent-id>/.claude
+source ~/.claude-lab/<agent-id>/.claude/agent.env
+cd ~/.claude-lab/<agent-id>
+claude --mcp-config .claude/.mcp.json
 ```
 
-(Adapt to whatever invocation your `claude` CLI version uses for project-scoped runs.)
+Start it from `~/.claude-lab/<agent-id>`, not from `.claude` inside it: Claude Code looks for `.claude/settings.json` (hooks) and `.claude/CLAUDE.md` under the folder you start it in. `--mcp-config` names the file with the brain's address.
 
 Expected behaviour:
 
 1. The CLI opens cleanly.
-2. The SessionStart hook runs (you can confirm via `tail ~/.claude-lab/<agent-id>/.claude/logs/session-start.log`).
+2. The SessionStart hook runs (you can confirm via `tail ~/.claude-lab/<agent-id>/.claude/logs/hooks.log`).
 3. Ask the agent: "What is your role?" — it should respond with the role you set in step 11.
 4. Ask the agent: "Recall recent entries from scope 50-external." — it should call `gbrain-recall.recent` and return results (at minimum, the URL you forwarded in step 10 of Path A).
 
@@ -481,11 +493,15 @@ Repeat steps 11–14 for every additional agent the user wants. Each one is inde
 
 **Revoking an agent.** `sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-agent-token.py --agent <name> --revoke`.
 
-**Backing up the vault.** The vault is `${VAULT_ROOT}`. `rsync` it to wherever you keep backups, daily. You can ignore Postgres — it is recomputable from markdown.
+**Backing up the vault.** The vault is `${VAULT_ROOT}`. `rsync` it to wherever you keep backups, daily.
 
-**Backing up Postgres.** Optional. `pg_dump -U gbrain gbrain > backup.sql` if you want to skip re-embedding on restore.
+**Backing up Postgres.** Required. Messages, tasks, agent tokens and the audit log exist only in the database, and there is no command that rebuilds the database from the notes. On the server:
 
-**Upgrading services.** Pull a newer commit, `rsync` to VPS, run `sudo bash scripts/install.sh` again (idempotent). It restarts the services itself and checks that they answer.
+```bash
+sudo -u postgres pg_dump gbrain | gzip > "gbrain-$(date +%F).sql.gz"
+```
+
+**Version and upgrading.** `cat /opt/gbrain/VERSION` shows what is installed. No such file means an install from before version 0.2.0. Steps, backup included: [upgrading.md](upgrading.md) (in Russian).
 
 **Updating the bot on your computer.** `install-local.sh` never overwrites files that are already in `$INBOX_AGENT_HOME`, so your edits stay, and so do the old bot and hook. To update them, from a fresh copy of the repository:
 

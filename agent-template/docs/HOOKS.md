@@ -282,24 +282,9 @@ Replace `npx prettier --write` with your formatter: `black` (Python), `gofmt` (G
 
 Creates atomic commits after each Claude response. Combine with `claude -w feature-branch` (worktrees) for isolated auto-committed feature branches.
 
-### Sync session to gbrain on Stop
+### Read from gbrain on session start
 
-```json
-{
-  "hooks": {
-    "Stop": [{
-      "matcher": "",
-      "hooks": [{
-        "type": "command",
-        "command": "bash scripts/gbrain-recall-on-start.sh >> /tmp/gbrain-recall-on-start.log 2>&1 &",
-        "timeout": 10
-      }]
-    }]
-  }
-}
-```
-
-Uploads HOT+WARM memory to gbrain for semantic search across sessions. The script (`gbrain-recall-on-start.sh`) uses `temp_upload` + `add_resource` to create indexed resources at `gbrain://notes/{agent}-sessions/{date}`. Runs in background (`&`) so it doesn't block the session exit. Combine with a daily cron (`30 6 * * *`) for redundancy. See MEMORY.md for full details.
+`install.sh` already wires this: `hooks/session-start-hook.sh` runs `scripts/gbrain-recall-on-start.sh`, which asks recall for the top matches and puts them into `core/hot/recent.md`. The script only reads; nothing uploads the session to gbrain.
 
 ### Inject context on session start
 
@@ -322,6 +307,8 @@ stdout from exit-0 hooks on `SessionStart` and `UserPromptSubmit` is added to Cl
 
 ## Production Hooks (multi-agent pattern)
 
+> An example of a bigger setup. **These scripts are not in this repository**: `install.sh` installs three hooks, `session-start-hook.sh`, `stop-hook.sh` and `precompact-hook.sh` ([hooks/README.md](../hooks/README.md)). Write the others yourself if you need them.
+
 These hooks form the production memory and safety pipeline for agents running via Telegram gateway.
 
 ### All production hooks
@@ -340,7 +327,7 @@ These hooks form the production memory and safety pipeline for agents running vi
 | activity-logger.sh | PostToolUse | Audit trail (local JSONL) |
 | auto-capture.mjs | Stop | Captures conversation to gbrain |
 | write-handoff.sh | Stop | Generates handoff.md (last 10 entries) |
-| flush-to-gbrain.sh | PreCompact | Saves HOT+WARM to OV before compaction |
+| flush-to-gbrain.sh | PreCompact | Saves HOT+WARM to gbrain before compaction |
 | compact-notify.sh | PreCompact | Notifies about compaction |
 | close-heartbeat.sh | Stop | Sets agent status offline |
 
@@ -400,8 +387,8 @@ All 12 hooks wired together. Replace `{agent}` with your agent directory name (e
       {"type": "command", "command": "$HOME/.claude-lab/{agent}/hooks/session-bootstrap.sh", "timeout": 10}
     ]}],
     "UserPromptSubmit": [{"matcher": "", "hooks": [
-      {"type": "command", "command": "node $HOME/.gbrain/claude-code-memory-plugin/scripts/auto-recall.mjs", "timeout": 5},
-      {"type": "command", "command": "node $HOME/.gbrain/claude-code-memory-plugin/scripts/local-recall.mjs", "timeout": 5},
+      {"type": "command", "command": "node $HOME/.claude-lab/{agent}/hooks/auto-recall.mjs", "timeout": 5},
+      {"type": "command", "command": "$HOME/.claude-lab/{agent}/hooks/local-recall.sh", "timeout": 5},
       {"type": "command", "command": "$HOME/.claude-lab/{agent}/hooks/correction-detector.sh", "timeout": 3}
     ]}],
     "PreToolUse": [{"matcher": "Bash", "hooks": [
@@ -416,7 +403,7 @@ All 12 hooks wired together. Replace `{agent}` with your agent directory name (e
       {"type": "command", "command": "$HOME/.claude-lab/{agent}/hooks/compact-notify.sh", "timeout": 5}
     ]}],
     "Stop": [{"matcher": "", "hooks": [
-      {"type": "command", "command": "node $HOME/.gbrain/claude-code-memory-plugin/scripts/auto-capture.mjs", "timeout": 10},
+      {"type": "command", "command": "node $HOME/.claude-lab/{agent}/hooks/auto-capture.mjs", "timeout": 10},
       {"type": "command", "command": "$HOME/.claude-lab/{agent}/hooks/close-heartbeat.sh", "timeout": 5},
       {"type": "command", "command": "$HOME/.claude-lab/{agent}/hooks/write-handoff.sh", "timeout": 5}
     ]}]

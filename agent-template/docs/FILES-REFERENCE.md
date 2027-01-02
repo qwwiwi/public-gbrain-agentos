@@ -1,5 +1,7 @@
 # Files Reference -- Complete Map
 
+> **What this page is.** A description of the general agent layout, ported from [`public-architecture-claude-code`](https://github.com/qwwiwi/public-architecture-claude-code). It includes parts that are **not in this repository**: the Telegram gateway, the message bus, the script that fills `handoff.md`. What `agent-template/install.sh` really creates is in [SETUP-GUIDE.md](SETUP-GUIDE.md).
+
 Every file in the agent workspace, its role, who fills it, when it loads, and access rules.
 
 ## Legend
@@ -53,7 +55,7 @@ Rolling 14-day memory. Auto-compressed. Loaded every session.
 
 **Lifecycle:**
 1. `trim-hot.sh` (05:00 UTC) extracts old HOT entries -> appends to WARM as `## YYYY-MM-DD (auto-compressed)` sections
-2. `compress-warm.sh` (06:00 UTC) re-compresses WARM if >10KB using Sonnet -> topic-based key facts
+2. `compress-warm.sh` (06:00 UTC) re-compresses WARM if >4KB using Sonnet -> topic-based key facts
 3. `rotate-warm.sh` (04:30 UTC) moves entries >14 days to COLD (MEMORY.md)
 4. Agent can write important decisions during session
 
@@ -73,7 +75,7 @@ Rolling 24h journal. Every conversation turn recorded. Loaded every session.
 **Entry format:**
 ```
 ### YYYY-MM-DD HH:MM [source_tag]
-**Принц:** user message snippet (200 chars max)
+**Operator:** user message snippet (200 chars max)
 **Agent:** agent response snippet (200 chars max)
 ```
 
@@ -99,18 +101,17 @@ Archive. NOT loaded into session context. Accessed via Read tool when needed.
 
 ## Layer 6: Semantic Memory -- gbrain (L4)
 
-External semantic database. NOT a file. Accessed via HTTP API.
+NOT a file in the workspace.
 
-| Resource | Role | Loads | Writer | Access |
-|----------|------|-------|--------|--------|
-| **gbrain://user/{agent}/memories/*** | Extracted semantic facts from conversations. LLM-powered extraction of preferences, decisions, entities (via gbrain memory MCP) | on-demand (curl) | **gateway.py** (`push_to_gbrain()` in background thread) | agent searches via curl, gateway writes |
+The shared memory is the gbrain server from this repository. The agent reaches it through the MCP tools from its `.mcp.json`; its key is in the same file and is sent as `Authorization: Bearer <key>`.
 
-**Anti-pollution guards:**
-- `forwarded` messages -> "Do NOT extract as operator's own preferences"
-- `external_media` -> "Not operator's own words"
-- `own_text`/`own_voice` -> no guard (operator's direct words)
+| Direction | What happens |
+|---|---|
+| Session start | the `SessionStart` hook runs `scripts/gbrain-recall-on-start.sh`, which **reads**: it asks recall for the top matches and puts them into `core/hot/recent.md` |
+| Search | the agent calls the `recall` tool |
+| Save | the agent calls a tool such as `create_decision_note` or `append_daily_log` |
 
-**Who can touch:** Gateway (write via API), agent (search via curl), gbrain service (manages storage).
+Nothing uploads HOT or WARM to gbrain by itself: what the others must know, the agent saves with a tool.
 
 ---
 
@@ -149,7 +150,7 @@ Cron jobs, utilities, automation. NOT loaded into context. Executed by cron or m
 | File | Role | Runs | Writer |
 |------|------|------|--------|
 | **trim-hot.sh** | Compress HOT >24h entries via Sonnet | cron 05:00 UTC daily | developer |
-| **compress-warm.sh** | Re-compress WARM via Sonnet if >10KB | cron 06:00 UTC daily | developer |
+| **compress-warm.sh** | Re-compress WARM via Sonnet if >4KB | cron 06:00 UTC daily | developer |
 | **rotate-warm.sh** | Move WARM >14d to COLD | cron 04:30 UTC daily | developer |
 | **memory-rotate.sh** | Archive COLD >5KB to monthly files | cron 21:00 UTC daily | developer |
 
@@ -165,7 +166,7 @@ All secrets in ONE shared folder: `~/.claude-lab/shared/secrets/`
 
 | Path | Role | Access |
 |------|------|--------|
-| **shared/secrets/gbrain.key** | gbrain API key | scripts read, agent NEVER outputs |
+| **.mcp.json**, **agent.env** (in the workspace, mode 600) | gbrain key of this agent | Claude Code and hooks read, agent NEVER outputs |
 | **shared/secrets/telegram/bot-token-{agent}** | Telegram bot token (per bot) | gateway reads, agent NEVER outputs |
 | **shared/secrets/db-service-account.json** | Database service account | message bus reads, agent NEVER outputs |
 | **shared/secrets/groq-api-key** | Groq Whisper API key | transcription reads, agent NEVER outputs |
@@ -215,7 +216,7 @@ Telegram router. Shared across agents. NOT loaded into agent context.
 | LEARNINGS.md | varies | Agent needs past mistakes |
 | Skills (15) | ~50 KB total | Skill tool invocation |
 | Scripts (30) | ~70 KB total | Never in context |
-| gbrain | unlimited | curl search |
+| gbrain | unlimited | `recall` tool |
 | Secrets | <1 KB each | Never in context |
 
 ---

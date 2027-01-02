@@ -6,7 +6,7 @@ How the system works, in enough detail that you can debug it and extend it witho
 
 ## Overview
 
-Three MCP services on a VPS, a local Telegram bot on your workstation, a markdown vault as the source of truth, Postgres + pgvector as a recomputable index, and an ingest worker that keeps the index in sync with the vault.
+Three MCP services on a VPS, a local Telegram bot on your workstation, a markdown vault for the notes, Postgres + pgvector for their indexed copy and for everything that is not a note, and an ingest worker that computes the vectors. A fourth MCP service, the task board (`task_mcp`, port 8769), is installed but not started: [task-mcp-integration.md](task-mcp-integration.md).
 
 ```
                               local                      VPS
@@ -31,7 +31,7 @@ Three MCP services on a VPS, a local Telegram bot on your workstation, a markdow
                                             +-----------------------------+
 ```
 
-Markdown stays canonical. Everything else is rebuildable from markdown + the auth table.
+Every note is stored twice: as a markdown file and as text in `documents`. Vectors and chunks can be recomputed from `documents`. Messages, tasks, tokens and the audit log exist only in Postgres, and no command here rebuilds the database from the markdown files, so back up both.
 
 ---
 
@@ -49,15 +49,17 @@ All three speak MCP over HTTP using FastMCP's `streamable-http` transport. They 
 |---|---|---|
 | `create_decision_note` | `30-decisions` | Decision records (context, decision, consequences, alternatives) |
 | `create_runbook_note` | `70-runbooks` | Operational runbooks (incident response, deploy procedures) |
-| `create_error_pattern_note` | `80-error-patterns` | Recurring failure modes (symptom, root cause, fix) |
-| `create_external_note` | `50-external`, `50-knowledge` | External content: URLs, transcripts, screenshots, voice-to-text |
+| `create_error_pattern_note` | `80-error-patterns` | Recurring failure modes (trigger, prevention rule, details) |
+| `create_external_note` | `50-external` | External content: URLs, transcripts, screenshots, voice-to-text |
 | `create_handoff` | `90-inbox` | Inter-session handoff notes |
 | `append_daily_log` | `20-daily` | Daily journal entry append |
 | `supersede_decision` | `30-decisions` | Mark an old decision as superseded, link to the new one |
-| `update_document` | (caller's scope) | Patch an existing file by path |
-| `update_index` | `90-inbox` | Rebuild the `_index.md` page of a folder from its children |
+| `update_document` | the folder of the file | Replace the body of an existing note by path. Decisions and error patterns are refused: they are not edited |
+| `update_index` | the folder itself | Rebuild the `_index.md` page of a folder from its children |
 
-**Auth contract:** every call requires `Authorization: Bearer <token>`. The token's sha256 is looked up in `agent_tokens`; the `agent` and `can_write_scopes` columns determine identity and what folders the call may write into. Attempting to write outside your scopes returns 403.
+**Auth contract:** every call requires `Authorization: Bearer <token>`. The token's sha256 is looked up in `agent_tokens`; the `agent` and `can_write_scopes` columns determine identity and what folders the call may write into. Writing outside your scopes is refused: the tool answers with an error that names the missing scope.
+
+The list above is the full `GBRAIN_TOOLS=all` set; the default shows five of these tools ([overview.md](overview.md#какие-инструменты-видит-агент), in Russian). Six `slot_*` tools (small private notepads) come with the full set too.
 
 **AuthCaptureMiddleware:** see "Auth model" below. The middleware reads the header per-request and stashes it in a `ContextVar` that the tool handler retrieves. Do not "simplify" this by reading the header inside `_extract_token` — under FastMCP's stateless-HTTP mode the headers do not propagate to the tool context.
 
@@ -69,12 +71,12 @@ All three speak MCP over HTTP using FastMCP's `streamable-http` transport. They 
 
 | Tool | Behaviour |
 |---|---|
-| `recall(query, scope?, limit=10)` | Hybrid search — vector + FTS + RRF + temporal decay + source_weights |
-| `recent(scope?, limit=20)` | Recently created/modified vault entries, optionally scoped |
-| `related(path_or_id, limit=10)` | Find entries similar to a known one (vector-only) |
-| `get(path_or_id)` | Fetch one file's full body + metadata |
-| `reindex_check()` | Sanity check — count of files in vault vs rows in `documents`, drift report |
-| `stats()` | Per-scope counts, last-updated timestamps, vault size |
+| `recall(query, limit=5, scopes?, agent_filter?, source_types?)` | Hybrid search — vector + FTS + RRF + temporal decay + source_weights |
+| `recent(scope, limit=10)` | Most recently updated notes of one folder; `scope` is required |
+| `related(path, limit=5)` | Notes linked with this one by `[[path]]` or `related:`, in both directions |
+| `get(path)` | One note's full body + metadata |
+| `reindex_check()` | Notes whose file is missing or differs from the copy in `documents` (`GBRAIN_TOOLS=all`) |
+| `stats()` | Notes per scope, last update, pending embedding jobs, chunk count (`GBRAIN_TOOLS=all`) |
 
 **No writes ever.** A compromised recall token leaks data (bad) but cannot corrupt the vault. A compromised memory token can write garbage (worse). Issue recall-only tokens to research agents that should not be allowed to write.
 
@@ -86,16 +88,18 @@ All three speak MCP over HTTP using FastMCP's `streamable-http` transport. They 
 
 | Tool | Behaviour |
 |---|---|
-| `notify(to_agent, payload)` | Enqueue a task in `outbox` table for the recipient |
-| `ack(task_id, result?)` | Mark a task as completed |
-| `escalate(task_id, reason)` | Bump priority; re-route to a designated escalation agent |
-| `broadcast(to_agents[], payload)` | Fan-out notify |
-| `list_my_pending()` | Caller's pending tasks (filtered by `to_agent = me`) |
-| `list_recent_deliveries(limit=20)` | Recent outbox rows the caller can see |
-| `get_delivery(task_id)` | One row by id |
-| `stats()` | Per-agent counts of pending/acked/escalated |
+| `notify(to_agent, payload, task_id?, max_attempts=5)` | Put a message for one agent into the `delivery_outbox` table. An own `task_id` may have up to 128 characters |
+| `ack(task_id)` | Close a delivery addressed to the caller; `acked: false` if it is someone else's or already closed |
+| `escalate(to_agent, payload, reason)` | `notify` marked as high priority, with 10 attempts |
+| `broadcast(agents, payload)` | `notify` to several agents |
+| `list_my_pending(limit=20)` | The caller's undelivered messages |
+| `list_recent_deliveries(limit=50, status_filter?)` | Recent deliveries of **all** agents, message text included |
+| `get_delivery(task_id)` | One delivery by id |
+| `stats()` | Number of deliveries per status |
 
-Tasks are at-least-once: a worker re-delivers if no ack arrives within `next_retry_at`. Idempotency is the recipient's responsibility (use the `task_id`).
+The default `core` set shows `notify` and `ack`; the rest needs `GBRAIN_TOOLS=all`.
+
+Delivery is at-least-once. A separate worker posts each message to the address of the recipient from `AGENT_GATEWAYS`; an HTTP 2xx answer closes the delivery, a failed request is repeated after 10, 20, 40 and 80 seconds, a 4xx answer other than 429 fails it at once. The same message may arrive twice: the recipient should compare the `task_id`. The worker builds the text the agent sees; it leaves out fields that start with `_` and hides values under names like `token`, `api_key` or `password`.
 
 ---
 
@@ -113,28 +117,39 @@ Plain markdown on a filesystem, mounted at `${VAULT_ROOT}` (default `/opt/gbrain
 | `40-projects/` | Per-project working notes (status, blockers, deliverables) |
 | `50-external/` | Content forwarded into the inbox (URLs, voice notes, screenshots) |
 | `50-knowledge/` | Curated explanations of topics (vs. raw external content) |
-| `60-tasks/` | Task tracking, kanban-style notes |
+| `60-tasks/` | Notes about tasks. Not the task board: that lives in Postgres |
 | `70-runbooks/` | Step-by-step procedures (deploy, restore, on-call) |
 | `80-error-patterns/` | Recurring problems with their resolutions |
-| `90-inbox/` | Triage area for items not yet classified |
+| `90-inbox/` | Handoff notes between agents and sessions |
 
-**Why markdown?** Three reasons. (1) Human-editable in any text editor without depending on this stack. (2) Re-indexable — if Postgres dies, you re-run the ingest worker and the index rebuilds from markdown. (3) Diffable — `git` works natively, you can review your agents' writes the same way you review code.
+**Why markdown?** Three reasons. (1) Human-editable in any text editor without depending on this stack. (2) Durable — the notes stay readable even without the database, though search needs it: keep a `pg_dump` as well. (3) Diffable — `git` works natively, you can review your agents' writes the same way you review code.
 
-**File naming:** `YYYY-MM-DD-<slug>.md` is the convention but not enforced. The agent name and write timestamp are also in YAML frontmatter at the top of each file.
+**Folders, scopes and tools.** A scope in a token is the name of a folder. These folders have a tool that creates notes in them: `20-daily`, `30-decisions`, `50-external`, `70-runbooks`, `80-error-patterns`, `90-inbox`. The other six (`10-strategy`, `10-system`, `20-metrics`, `40-projects`, `50-knowledge`, `60-tasks`) have none yet: the right to them allows `update_document` and `update_index` on notes that are already there, nothing more.
+
+**Rights that are not folders:**
+
+| Scope | What it opens |
+|---|---|
+| `10-tasks` | The task board (`task_mcp`): changing tasks with write, reading them with read. The folder `60-tasks` does **not** give this right |
+| `swarm` | Sending and acknowledging messages, for a token that writes to no folder |
+| `slots` | The `slot_*` tools |
+
+**File naming:** the tools write `YYYY-MM-DD-<slug>.md`; external notes go into a subfolder per source, a daily log is `YYYY-MM-DD.md`, a handoff `<from>-to-<to>-YYYY-MM-DD.md`.
 
 **Frontmatter:**
 
 ```yaml
 ---
-title: "Decision: pin embedding model to multilingual-e5-large"
+type: decision
+created: '2026-05-16T12:34:56Z'
+updated: '2026-05-16T12:34:56Z'
 agent: coordinator-agent
-scope: 30-decisions
-created_at: 2026-05-16T12:34:56Z
 tags: [embeddings, vector-search]
+related: []
 ---
 ```
 
-The ingest worker reads frontmatter; recall returns it in result metadata.
+The title is the first `#` heading of the note; the scope is the folder. `get` returns the frontmatter; `recall` returns path, type, score, snippet and scope.
 
 ---
 
@@ -181,56 +196,51 @@ HTTP request --> AuthCaptureMiddleware --> FastMCP HTTP app --> tool handler
 
 ## Recall — hybrid search, RRF, decay, source_weights
 
-`recall(query, scope?, limit=10)` executes the following pipeline:
+`recall(query, limit=5, scopes?, agent_filter?, source_types?)` executes the following pipeline. Folders the token may not read are left out from the first step on. Answers are cached for 90 seconds.
 
 ### Step 1: two parallel candidate sets
 
-**Vector candidates:** embed the query with the same FastEmbed model used for ingestion (`multilingual-e5-large`, 1024 dims). Cosine search against `chunks.embedding` (one row per chunk, vector(1024)) using the HNSW index, joined back to `documents` by `chunks.doc_id`. Take top 50 documents (deduped on doc_id, keeping the best-scoring chunk).
+**Vector candidates:** embed the query with the same FastEmbed model used for ingestion (`multilingual-e5-large`, 1024 dims). Cosine search against `chunks.embedding` (one row per chunk, vector(1024)) using the HNSW index, joined back to `documents` by `chunks.doc_id`.
 
-**Lexical candidates:** convert the query to a `tsquery` (`websearch_to_tsquery`). Match against `documents.body_tsv` (and/or `chunks.content_tsv`) using the GIN index. Rank by `ts_rank_cd`. Take top 50.
+**Lexical candidates:** convert the query with `websearch_to_tsquery` and match it against `chunks.content_tsv` using the GIN index, ranked by `ts_rank_cd`.
 
 ### Step 2: Reciprocal Rank Fusion
 
-For each candidate present in either set, compute:
-
 ```
-rrf_score = sum over each list:  1 / (k + rank_in_list)
+rrf_score = 0.6 / (60 + vector_rank) + 0.4 / (60 + lexical_rank)
 ```
 
-with `k = 60`. RRF rewards items that appear in both lists; lone vector hits or lone lexical hits both contribute but at lower weight.
+A note found in both lists gets both parts. The weights are `GBRAIN_RRF_WEIGHT_VEC` and `GBRAIN_RRF_WEIGHT_BM25`; if only one list has results, it gets the full weight.
 
-### Step 3: temporal decay
+### Step 3: source_weights
 
-Multiply the RRF score by an exponential decay based on `updated_at`:
+Multiply by the weight of the note type from `services/recall_mcp/source_weights.py`:
 
-```
-decay = exp(-age_days / half_life_days)
-```
-
-Default `half_life_days = 180`. Older notes are not erased but ranked lower for ties.
-
-### Step 4: source_weights
-
-Multiply by a per-scope weight from `services/recall_mcp/source_weights.py`:
-
-| Scope | Default weight |
+| Note type | Weight |
 |---|---|
-| `80-error-patterns` | 3.0 |
-| `70-runbooks` | 2.0 |
-| `30-decisions` | 1.5 |
-| `50-knowledge` | 1.2 |
-| `40-projects` | 1.0 |
-| `10-strategy`, `10-system` | 1.0 |
-| `20-daily`, `20-metrics` | 0.8 |
-| `50-external` | 0.7 |
-| `60-tasks` | 0.6 |
-| `90-inbox` | 0.5 |
+| `error-pattern` | 3.0 |
+| `decision` | 2.0 |
+| `runbook`, `protocol` | 1.5 |
+| `project` | 1.2 |
+| `external`, `knowledge`, any other | 1.0 |
+| `daily` | 0.0 — never in the results |
 
-Rationale: a query like "how do we redeploy the recall service" should preferentially surface a runbook over a daily-log mention. A query about a past failure mode should bias toward error-patterns. The weights are a default — tune them in `source_weights.py` for your usage.
+A question about a past failure should meet the error pattern first. Tune the numbers for your usage and restart `gbrain-recall-mcp`.
 
-### Step 5: scope filter and limit
+### Step 4: temporal decay
 
-If `scope=` was passed, drop everything outside the requested scopes. Return the top `limit` rows with their frontmatter, body excerpt, and final score.
+Multiply by age since the last update:
+
+| Updated | Factor |
+|---|---|
+| less than 24 hours ago | 1.5 |
+| less than 7 days ago | 1.2 |
+| less than 30 days ago | 1.0 |
+| earlier | 0.9 |
+
+### Step 5: limit and linked notes
+
+Take the top `limit` results. With `GBRAIN_DIVERSIFY_MAX` above 0, one folder gets at most that many places while others have candidates. Then the notes those results link to with `[[path]]` are added with a fixed score of 0.5, so an answer can be longer than `limit`. Links lead only into the folders of this search.
 
 ---
 
@@ -242,19 +252,18 @@ A separate process (`gbrain-ingest-worker.service`) that consumes the `embedding
 
 1. Poll `embedding_jobs` where `status = 'pending'` using `FOR UPDATE OF ej SKIP LOCKED`: only the job row is locked, so a note can be edited while it is being embedded. If it was edited meanwhile, the job stays pending and runs again with the new text.
 2. For each job, look up the matching `documents` row (`doc_id`).
-3. Parse frontmatter (`agent`, `scope`, `title`, `created_at`) — already stored as `documents.frontmatter` JSONB.
-4. Chunk the body — current implementation splits the body into word-windows (defaults: `WINDOW_SIZE_DEFAULT=500` words, `OVERLAP_DEFAULT=50`). Token-level chunking via FastEmbed's tokenizer is a known follow-up.
-5. Embed each chunk with FastEmbed `multilingual-e5-large` (1024 dims).
-6. Upsert into `chunks` keyed by `(doc_id, position)`; store `chunk_hash` to make re-runs idempotent.
-7. Mark the job `status = 'completed'` (the table keeps one row per document and status, so the previous outcome is replaced) and take the next one. One job is one transaction; the worker sleeps only when the queue is empty.
+3. Chunk the body — current implementation splits the body into word-windows (defaults: `WINDOW_SIZE_DEFAULT=500` words, `OVERLAP_DEFAULT=50`). Token-level chunking via FastEmbed's tokenizer is a known follow-up.
+4. Embed each chunk with FastEmbed `multilingual-e5-large` (1024 dims).
+5. Upsert into `chunks` keyed by `(doc_id, position)`; store `chunk_hash` to make re-runs idempotent.
+6. Mark the job `status = 'completed'` (the table keeps one row per document and status, so the previous outcome is replaced) and take the next one. One job is one transaction; the worker sleeps only when the queue is empty.
 
-**Where do jobs come from?** Today, only `memory_mcp` writes them: every successful `create_*_note` / `update_document` call performs `_queue_embedding(doc_id)`. Files dropped directly into `${VAULT_ROOT}` on the filesystem are **not** automatically picked up — there is no inotify watcher in this distro. If you want to index a file you wrote by hand, call `memory_mcp.update_document(path=...)` or insert an `embedding_jobs` row manually.
+**Where do jobs come from?** Today, only `memory_mcp` writes them: every successful `create_*_note` / `update_document` call performs `_queue_embedding(doc_id)`. Files dropped directly into `${VAULT_ROOT}` on the filesystem are **not** automatically picked up — there is no inotify watcher in this distro. If you want to index a file you wrote by hand, insert its text into `documents` and a row into `embedding_jobs`: [troubleshooting.md](troubleshooting.md). `update_document` works only for notes the database already knows.
 
 **Idempotency:** the sha256 check makes the worker safe to restart, safe to run on a freshly restored vault, and safe to point at an existing populated DB.
 
 **Failure handling:** an embedding error (e.g. model not downloaded) is logged, the job is marked `failed` and the queue goes on. A `failed` job is queued again after 10 minutes. If the database connection is lost the worker exits and systemd restarts it.
 
-**FastEmbed model:** `intfloat/multilingual-e5-large`, 1024 dims, runs on CPU. First start downloads ~1GB into the FastEmbed cache. Subsequent starts are instant.
+**FastEmbed model:** `intfloat/multilingual-e5-large`, 1024 dims, runs on CPU. The installer downloads it once (about 2 GB) into `/var/lib/gbrain/fastembed`.
 
 ---
 
@@ -262,20 +271,19 @@ A separate process (`gbrain-ingest-worker.service`) that consumes the `embedding
 
 The local Telegram bot daemon (`inbox-agent/bot.py`, python-telegram-bot polling) is the only ingestion path you actively touch. On each inbound message it calls the hook (`inbox-agent/hooks/save-to-raw.sh`) synchronously, replies with a short ack, and exits the handler. The hook executes:
 
-1. Write the raw message (text + metadata) to a local file under `${INBOX_AGENT_HOME}/raw/YYYY/MM/DD/<timestamp>-<source>.md`.
-2. Immediately attempt to call `memory_mcp.create_external_note` with the same content, scope `50-external`, agent `inbox-agent`.
+1. Write the raw message (text + metadata) to a local file under `${INBOX_AGENT_HOME}/raw/YYYY-MM/<type>/<slug>.md`.
+2. Immediately attempt to call `memory_mcp.create_external_note` with the same content. The note goes to `50-external`; the agent name comes from the token.
 
-**Both writes attempt in parallel.** If the network is down or the brain is unreachable, the local raw write still succeeds. The compile cron job (`*/15 * * * *`) re-tries any raw files that still have `compiled: false` in their frontmatter.
+The local write comes first, so it survives when the network is down or the brain is unreachable. The shared write is **not** repeated later: the bot says that the shared memory did not take the message, and you forward it again.
 
 **Why dual-write?**
 
 - Resilience: a single network blip does not lose a forward.
 - Reviewability: the raw folder is a chronological audit trail you can read independently of the brain.
-- Migration safety: you can reset the brain DB and re-ingest from raw.
 
-**Compile cycle:** every 15 minutes, `inbox-agent/scripts/compile.sh` walks `raw/` for files with `compiled: false`, classifies them by content type (URL → fetch + extract; voice → Whisper transcribe; image → describe), enriches the markdown, writes a structured note via memory MCP, and flips the flag to `compiled: true`. The original raw file stays in place as an audit trail.
+**Compile cycle:** every 15 minutes, `inbox-agent/scripts/compile.sh` walks `raw/` for files with `compiled: false`, asks Sonnet for a structured note, writes it to `${INBOX_AGENT_HOME}/compiled/<type>/<slug>.md` and flips the flag to `compiled: true`. Both stay on your computer: compiled notes are not sent to the shared memory. The original raw file stays in place as an audit trail.
 
-**Daily digest:** at 09:00 UTC, `inbox-agent/scripts/daily-digest.sh` recalls the last ~26h of `50-external` writes, asks Sonnet for an HTML digest using `inbox-agent/prompts/digest.prompt.md` + `inbox-agent/config/digest-template.html`, and sends it to the user's Telegram via the Bot API.
+**Daily digest:** at 09:00 UTC, `inbox-agent/scripts/daily-digest.sh` takes the local `compiled/` notes of the last 26 hours (the shared memory is not asked), asks Sonnet for an HTML digest using `inbox-agent/prompts/digest.prompt.md` + `inbox-agent/config/digest-template.html`, and sends it to the user's Telegram via the Bot API.
 
 ---
 
@@ -295,7 +303,7 @@ The `skills/` folder is a vendored set of optional ingestion skills your agents 
 | `mcp-builder/` | Explicit invocation | Helper for building new MCP servers |
 | `telegram-chip/` | Telegram user-account access | MTProto bridge for reading personal Telegram |
 
-**Adding a skill:** create a directory under `skills/<your-skill>/` with a `SKILL.md` (the prompt the agent reads to understand when and how to use it), an optional `scripts/` folder for shell helpers, and reference the skill from `inbox-agent/config/classifier.yaml` so the bot routes the right content to it. See `skills/README.md` for the contract details.
+**Adding a skill:** create a directory under `skills/<your-skill>/` with a `SKILL.md` (the prompt the agent reads to understand when and how to use it), an optional `scripts/` folder for shell helpers. To make the bot recognise a new kind of link, edit the rules in `inbox-agent/hooks/save-to-raw.sh`; `config/classifier.yaml` is only a readable copy of them. See `skills/README.md` for the contract details.
 
 ---
 
@@ -323,8 +331,8 @@ The skeleton:
 │   ├── warm/
 │   │   └── decisions.md   # Key decisions, last ~14 days (always loaded)
 │   └── hot/
-│       ├── handoff.md     # Last ~10 entries from conversation log (always loaded)
-│       ├── recent.md      # Full conversation log (NOT loaded into session)
+│       ├── handoff.md     # Note for the next session (always loaded; you or the agent write it)
+│       ├── recent.md      # Log of turns (NOT loaded into session)
 │       └── archive/       # Old logs rotated out by date
 ├── tools/
 │   └── TOOLS.md           # Tool/service directory (Read on demand)
@@ -351,18 +359,18 @@ Within a workspace, memory lives in four tiers from fastest to slowest. The spli
 ```
 IDENTITY ───── always in context  (CLAUDE.md + core/USER.md + core/rules.md)
 WARM 14d ───── always in context  (core/warm/decisions.md)
-HOT ────────── handoff at startup (core/hot/handoff.md, last ~10 entries)
+HOT ────────── handoff at startup (core/hot/handoff.md)
 COLD ───────── Read tool on demand (core/MEMORY.md, core/LEARNINGS.md, tools/TOOLS.md)
 SHARED BRAIN ─ MCP on demand     (gbrain via .mcp.json — recall.*, memory.*, swarm.*)
 ```
 
 - **IDENTITY** — who the agent is, who its owner is, what its operational rules are. Small (~6–8 KB total), loaded via `@include` at every session start.
 - **WARM (decisions.md)** — material decisions made in the last ~14 days. Compact (~2–4 KB). Always loaded so the agent never "forgets" what was decided last week.
-- **HOT (handoff.md)** — the last ~10 entries from `recent.md` (the full conversation log). Loaded at session start by the SessionStart hook. The full `recent.md` is **never** loaded — only the slice the hook extracts.
+- **HOT (handoff.md)** — what the next session should know. Loaded via `@include`. Nothing fills it automatically: ask the agent to write it before you finish. `recent.md` is the log of turns; it is **not** loaded, the agent reads it with the `Read` tool.
 - **COLD** — `MEMORY.md`, `LEARNINGS.md`, `TOOLS.md`, `AGENTS.md`. Not loaded automatically. The agent reads them with the `Read` tool when relevant. This keeps the startup payload under ~3% of a typical 400k working window.
 - **SHARED BRAIN** — everything in the gbrain vault. Accessed via the 3 MCP servers in `.mcp.json`. The agent calls `recall.recall("query")` to find anything across history, or `memory.create_decision_note(...)` to write a new entry into the shared brain alongside its local `decisions.md`.
 
-The agent does not "choose" which layer to use — the layers are wired so the right one is in front of it at the right time. CLAUDE.md is always in context. `handoff.md` is in context after SessionStart. `decisions.md` is in context always. `MEMORY.md` is one Read away. Gbrain is one `recall` call away.
+The agent does not "choose" which layer to use — the layers are wired so the right one is in front of it at the right time. CLAUDE.md is always in context. `handoff.md` is in context always. `decisions.md` is in context always. `MEMORY.md` is one Read away. Gbrain is one `recall` call away.
 
 ### How workspaces consume the shared brain (MCP)
 
@@ -372,15 +380,18 @@ The `.mcp.json` rendered at install time registers three MCP servers — one eac
 {
   "mcpServers": {
     "gbrain-memory": {
-      "url": "https://<MCP_HOST>/memory/mcp",
+      "type": "http",
+      "url": "<MCP_HOST>/memory/mcp",
       "headers": { "Authorization": "Bearer <AGENT_BEARER>" }
     },
     "gbrain-recall": {
-      "url": "https://<MCP_HOST>/recall/mcp",
+      "type": "http",
+      "url": "<MCP_HOST>/recall/mcp",
       "headers": { "Authorization": "Bearer <AGENT_BEARER>" }
     },
     "gbrain-swarm": {
-      "url": "https://<MCP_HOST>/swarm/mcp",
+      "type": "http",
+      "url": "<MCP_HOST>/swarm/mcp",
       "headers": { "Authorization": "Bearer <AGENT_BEARER>" }
     }
   }
@@ -397,18 +408,20 @@ Three hooks live in each workspace's `hooks/` and are registered in `settings.js
 
 | Hook | Trigger | What it does |
 |---|---|---|
-| `session-start-hook.sh` | Claude Code session opens | Reads the last ~10 entries from `core/hot/recent.md` and writes them to `core/hot/handoff.md` so the next session starts with continuity. May also call `gbrain-recall.recent(scope='90-inbox')` and prepend the latest inbox items so the agent sees anything new since last session. |
-| `stop-hook.sh` | Session ends (Claude Code emits Stop event) | Appends the latest assistant/user turns to `core/hot/recent.md` (the full chronological log). This is **the** capture step — without it, no memory ever rotates. |
-| `precompact-hook.sh` | Claude Code is about to auto-compact context | Snapshots the current session into a more compressed form so nothing material is lost when auto-compact discards old turns. Typically writes a one-line entry to `core/hot/recent.md` and (if a decision was made) optionally calls `gbrain-memory.create_decision_note(...)` to dual-write into the brain. |
+| `session-start-hook.sh` | Claude Code session opens | Logs the start. If `agent.env` was loaded, runs `gbrain-recall-on-start.sh`: it searches the brain with the last lines of `handoff.md` (or `recent.md`) and puts the findings at the top of `core/hot/recent.md`. |
+| `stop-hook.sh` | The agent finished an answer (Stop event) | Appends the first 200 characters of the answer to `core/hot/recent.md` and the full event to `logs/verbose-YYYY-MM-DD.jsonl`. This is **the** capture step — without it, no memory ever rotates. |
+| `precompact-hook.sh` | Claude Code is about to compact the context | Copies `recent.md` to `core/hot/pre-compact/` and keeps the last 10 copies. |
 
-The Stop hook is the critical one. If it fails silently (a known antipattern in some headless `claude -p` modes), nothing rotates and the agent's memory drifts. Verify Stop hook output lands in `core/hot/recent.md` after every session by tailing the file or watching its `mtime`.
+No hook writes to the shared brain: a decision gets there only when the agent calls `create_decision_note`.
 
-The memory-rotation scripts in `scripts/` are run by cron, not by hooks. They are the "slow loop":
+The Stop hook is the critical one. If it fails silently (a known antipattern in some headless `claude -p` modes), nothing rotates and the agent's memory drifts. Look into `core/hot/recent.md` after a session: the last answer should be there.
 
-- `trim-hot.sh` (hourly) — when `recent.md` exceeds a size threshold, summarise the oldest section with a Sonnet subagent call and append the summary to `core/warm/decisions.md`; move the original chunk to `core/hot/archive/<date>.md`.
-- `rotate-warm.sh` (daily, 03:30) — when an entry in `decisions.md` is older than ~14 days, move it to `core/MEMORY.md` under the relevant section header.
-- `compress-warm.sh` (weekly, Sunday 04:00) — re-summarise overgrown `decisions.md` sections to keep the always-loaded warm tier compact.
-- `gbrain-recall-on-start.sh` (called by SessionStart) — query the brain for any new entries since last session in scopes the agent cares about.
+The memory-rotation scripts in `scripts/` are run by cron, not by hooks; `agent-template/install.sh` prints the lines, you add them (`setup.md`, step 13). They are the "slow loop", once a day each:
+
+- `rotate-warm.sh` — moves entries of `decisions.md` older than 14 days to `core/MEMORY.md`.
+- `trim-hot.sh` — when `recent.md` is over 10 KB, asks Sonnet to summarise entries older than 24 hours into `core/warm/decisions.md` and keeps the originals in `core/hot/archive/`.
+- `compress-warm.sh` — asks Sonnet to shorten `decisions.md` once it has grown.
+- `memory-rotate.sh` — archives `core/MEMORY.md` above 5 KB.
 
 ### Multi-agent scenarios
 
@@ -432,14 +445,11 @@ For deeper coverage of multi-agent patterns (per-agent Telegram bots, role bound
 
 You forward a YouTube URL to your Telegram bot at 14:00:
 
-1. **14:00:00** — Bot receives the message. `save-to-raw.sh` runs.
-2. **14:00:00.1** — Raw file written to `${INBOX_AGENT_HOME}/raw/2026/05/16/1716470400-telegram-fwd.md`.
-3. **14:00:00.2** — Hook calls `memory_mcp.create_external_note` with the URL + the forwarded text. Brain returns `gbrain_id`.
-4. **14:00:00.3** — Hook writes `gbrain_id` back into the raw file's frontmatter.
-5. **14:05:00** — Compile cron runs. Sees the raw file is compiled (`gbrain_id` present), skips.
-6. **14:05:01** — Another raw file from a different forward (a voice note) is found. Classifier routes it to `groq-voice`. Transcript is generated and written as a fresh `50-external` note via memory MCP.
-7. **VPS, async** — `memory_mcp.create_external_note` inserts the new file row into `documents` and enqueues an `embedding_jobs` row. The ingest worker picks the job up within a few seconds, chunks the body, embeds each chunk, and upserts rows into `chunks`. The note is now recallable.
-8. **15:00** — From your coordinator agent's MCP context, you call `recall.recent(scope='50-external', limit=10)`. The YouTube URL appears with `agent: inbox-agent`, score reflecting recency and scope weight.
-9. **Next morning 07:00** — Daily digest cron runs. Builds yesterday's recap. Bot sends it to you on Telegram.
+1. **14:00** — The bot receives the message and runs `save-to-raw.sh`, which writes `${INBOX_AGENT_HOME}/raw/2026-05/<type>/<slug>.md`.
+2. **A moment later** — The same script calls `memory_mcp.create_external_note`. The bot answers once both writes have been tried.
+3. **On the server** — `create_external_note` writes the file under `50-external/`, a row in `documents` and a job in `embedding_jobs`. `recent` shows the note at once. The ingest worker computes the vectors within seconds, and then `recall` finds it by meaning.
+4. **Within 15 minutes** — The compile job on your computer turns the raw file into a structured note in `compiled/`.
+5. **15:00** — Your coordinator agent calls `recent(scope='50-external')`. The URL is there with `agent: inbox-agent`.
+6. **Next day, 09:00 UTC** — The digest job sums up the compiled notes of the last 26 hours, and the bot sends it to you.
 
 Total moving parts the user touches: forward a Telegram message. Everything else is automated.

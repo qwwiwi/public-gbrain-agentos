@@ -95,8 +95,8 @@ JSON-RPC tool-calling protocol — function calls over HTTP that any
 MCP-aware client, including Claude Code, knows how to invoke.)
 
 The first service is **memory** — the write side. Agents call tools
-like `create_decision_note` and `create_runbook_note`. The service
-deduplicates by content hash, so retrying a write is free. It writes a
+like `create_decision_note` and `create_runbook_note`. Saving the very same
+note twice does not create a copy, so retrying a write is free. It writes a
 canonical markdown file into the vault and enqueues it for indexing.
 Decisions, runbooks, error patterns, handoffs — each has its own tool
 with its own schema, and each lands in a predictable folder.
@@ -124,9 +124,11 @@ function runs, looks up the agent's identity, and stores it where the
 tool function will see it. That identity ends up stamped on every
 audit-log row, every vault note's frontmatter, and every outbox entry.
 
-There is no way for the `coder-agent` to write a note that looks like
-it came from the `marketer-agent`, because the agent name is not a
-parameter — it is derived from the token. This sounds obvious. In
+The `coder-agent` cannot act as the `marketer-agent`: in the audit log,
+in decisions, runbooks, error patterns and external notes, and in
+messages the author comes from the token, not from a parameter. (Two
+tools, `create_handoff` and `append_daily_log`, print the name the caller
+gives into the note itself; the audit log still has the real one.) This sounds obvious. In
 practice almost every multi-agent system gets this wrong on the first
 try, because it is easy to pass an `agent_id` as a function argument
 and never notice that the argument is forgeable.
@@ -140,11 +142,11 @@ and never notice that the argument is forgeable.
 The three services share one Postgres database and one filesystem
 vault. The vault is plain markdown organized into semantic folders —
 `30-decisions/`, `70-runbooks/`, `80-error-patterns/`, and so on.
-Markdown is the canonical store. The Postgres index is derived: if you
-blow it away, a reindex job rebuilds it from the vault. Your data is
-human-readable, grep-able, version-controllable in git, and survives
-any database catastrophe. The database is fast; the markdown is
-permanent.
+Every note is a markdown file plus a copy of its text in Postgres, where
+search works. Your notes are human-readable, grep-able and stay with you
+without this software. Messages, tasks, tokens and the audit log live only
+in Postgres, and no command rebuilds the database from the files, so back
+up both: the vault folder and a `pg_dump`.
 
 You can read the full service breakdown in
 [services/memory_mcp/](../services/memory_mcp/),
@@ -161,22 +163,19 @@ There are four tiers, and each one has a clear job. They map onto
 different files and different access patterns, and the lifetime
 shortens as the heat rises.
 
-**Hot** is the last day or two of activity. It lives in a file the
-agent reads at startup — `recent.md` in the agent's workspace. Every
-turn the agent takes appends a one-line snippet here: the user prompt,
-a short summary of what the agent did, the timestamp. Hot memory is
-small on purpose. Ten to twenty entries is enough to remind the agent
-what it was doing yesterday, not enough to crowd the context window.
-Hot is where "what was I working on?" gets answered without a recall
-call.
+**Hot** is the last day or two of activity. It lives in
+`recent.md` in the agent's workspace: after every turn a hook appends the
+time and the start of the agent's answer. The agent opens this file when
+it needs it. What the next session must know goes into `handoff.md` next
+to it, which is loaded at every start; you or the agent write it. Hot is
+where "what was I working on?" gets answered without a recall call.
 
-**Warm** is decided knowledge — `decisions.md` and `LEARNINGS.md`.
+**Warm** is decided knowledge — `decisions.md` (loaded at every start) and
+`LEARNINGS.md` (read on demand).
 These files do not grow with every turn; they grow when something is
 worth remembering. A decision goes in when you choose between two
 paths and want to remember why. A learning goes in when you fix a bug
-and want the next agent to know the pattern. Warm is read on demand:
-the agent loads it when the current task touches a topic the warm
-layer covers. The agent template includes both files with an explicit
+and want the next agent to know the pattern. The agent template includes both files with an explicit
 schema so writes are uniform.
 
 **Cold** is the long tail — every note ever written, indexed for
@@ -189,8 +188,8 @@ unprompted; it is reached through a tool call, on intent.
 
 **Shared** is the cross-agent layer — the vault on the VPS, accessible
 to every agent through the MCP API. When the `coder-agent` writes a
-decision about your deploy pipeline, it dual-writes: one copy goes
-into its local `decisions.md` (warm, personal), one goes into the
+decision about your deploy pipeline, it should write twice: one copy
+goes into its local `decisions.md` (warm, personal), one goes into the
 shared vault via `memory.create_decision_note` (cold, team). The next
 time the `marketer-agent` asks "how do we deploy?", the shared vault
 answers. Each agent gets the benefit of every other agent's writing
@@ -203,12 +202,10 @@ without coordinating anything.
 > feel fast and remember everything. Get them wrong and you either
 > burn tokens or forget yesterday.
 
-The rotation between tiers is automatic. A small cron job moves
-entries older than fourteen days from warm to cold. Hot is pruned to
-the last twenty turns at session start. You do not curate this by
-hand — you set the rules once and the system maintains itself. When
-you decide the rules are wrong, you change one config value and the
-next cron cycle adopts the new policy.
+The rotation between tiers is done by four small cron jobs: entries of
+the log older than a day are summarised into warm, entries of warm older
+than fourteen days move to the local archive. The installer prints the
+cron lines, you add them once.
 
 ## The Inbox Pattern
 
@@ -221,34 +218,33 @@ The pattern is simple. One agent — call it the `inbox-agent` — owns a
 single channel that you dump everything into. In this repo that
 channel is a Telegram bot, but it could be an email address, an RSS
 feed, or a folder you drop files into. The inbox agent does three
-things in order: it captures raw input, it dual-writes a backup, and
-it asks a slower agent to summarize.
+things in order: it captures raw input, it writes a second copy to the
+shared memory, and it asks a model to summarize.
 
 Capture is dumb on purpose. The bot receives your message, writes the
-raw payload to `raw/YYYY-MM/{type}/{slug}.md` on disk, and
-simultaneously calls `memory.create_external_note` to mirror it into
+raw payload to `raw/YYYY-MM/{type}/{slug}.md` on disk, and then
+calls `memory.create_external_note` to mirror it into
 the shared vault under `50-external/`. Dual-writing buys you a
 guarantee: if the VPS is down, the local copy survives; if the local
 disk dies, the shared copy survives. Either alone is a single point
 of failure, and outages always come on the day you most needed the
 note you forwarded yesterday.
 
-The summarization runs out-of-band. A cron every six hours scans for
+The summarization runs out-of-band. A cron every 15 minutes scans for
 raw notes with `compiled: false`, asks a cheaper model to produce a
-structured summary with decisions, action items, and tags, and writes
-the result alongside the raw note with `compiled: true`. The raw note
-never gets deleted — you can always go back to it — but the compiled
-version is what the rest of your agents will actually find in recall.
+structured summary with takeaways and tags, and writes the result to the
+local `compiled/` folder. The daily digest is built from it. The raw note
+never gets deleted. Your other agents find the original text through
+recall: compiled notes stay on your computer.
 
 This separation is the point. You should never have to decide, at
-capture time, whether something is a decision or a learning or a
-knowledge base entry. You forward, the inbox stores, the summarizer
-classifies, and the recall layer finds it later by meaning. The
+capture time, where something belongs. You forward, the inbox stores,
+and the recall layer finds it later by meaning. The
 cognitive load on you is one button: forward.
 
 The reference implementation lives in
-[inbox-agent/](../inbox-agent/README.md). It is roughly one hundred
-and fifty lines of bash and Python — small enough to read in one
+[inbox-agent/](../inbox-agent/README.md). It is a few hundred
+lines of bash and Python — small enough to read in one
 sitting and modify for your own ingestion channel.
 
 ## What You'll Build
@@ -257,31 +253,30 @@ The deployment is two-sided. One side is a VPS that hosts the shared
 brain. The other side is your local machine — laptop, workstation, or
 wherever your agents actually run.
 
-On the VPS you will have **Postgres 15 or newer** with the `pgvector`
+On the VPS you will have **Postgres 16** with the `pgvector`
 extension, holding the search index and metadata tables. You will
 have **three MCP services** — memory, recall, swarm — each a small
 Python process listening on its own port. An **ingest worker**
 processes the embedding queue: when memory writes a note, the worker
 generates the embedding and indexes it. A **reverse proxy** (Caddy is
-the recommended default) gives all three services one TLS-protected
-hostname. If you want the inbox pattern, an **optional Telegram bot**
-runs as a separate process on the same VPS.
+the recommended default) gives all services one TLS-protected
+hostname. A fourth service, the task board, is installed but started by
+hand.
 
-On your local machine you will have **Claude Code** with a workspace
-per agent. An "agent" here is just a directory with its own
+On your local machine you will have the **Telegram bot** of the inbox
+pattern and **Claude Code** with a workspace per agent. An "agent" here is just a directory with its own
 `CLAUDE.md`, its own skills, and its own bearer token. You will have
 an **`.mcp.json` file** in each workspace pointing the agent at the
 three MCP services. This is the integration surface: once it is set,
 the agent can call `memory.create_decision_note(...)` like a local
 function. Each workspace also keeps **local memory files** —
-`recent.md`, `decisions.md`, `LEARNINGS.md` — populated by the hooks
-that fire after each turn.
+`recent.md`, filled by a hook after each turn, and `decisions.md` and
+`LEARNINGS.md`.
 
 The split matters. Secrets stay on your laptop. Your agents run with
 full local filesystem access, which is what you want for real work.
-The VPS is small and mostly stateless — it holds the search index but
-the canonical markdown lives in a git-tracked vault. You can rebuild
-the VPS from scratch in an hour without losing knowledge.
+The VPS holds the notes and the database, so it is the part to back up:
+with a copy of the vault and a database dump you can move to a new server.
 
 For the build itself, see
 [agent-template/docs/FIRST-AGENT.md](../agent-template/docs/FIRST-AGENT.md)
@@ -312,8 +307,8 @@ using a local embeddings model — `FastEmbed` with
 Third, it runs a hybrid search in Postgres: vector similarity via
 `pgvector`, full-text via Postgres's built-in tsvector, and a fusion
 step that combines the two with reciprocal-rank fusion plus a small
-temporal-decay multiplier. Fourth, it returns the top N snippets as a
-JSON response.
+temporal-decay multiplier and a weight per note type. Fourth, it returns
+the top N snippets as a JSON response.
 
 The agent receives the snippets, integrates them into its context,
 and answers your question with citations to actual decisions you made
@@ -321,10 +316,9 @@ months ago. The whole round trip — embed, search, fuse, respond —
 typically completes in 50 to 200 milliseconds on a small VPS.
 
 Writes are symmetric. Your agent calls
-`memory.create_decision_note(title=..., body=..., why=...)`. The
-memory service hashes the body, checks if that hash already exists,
-writes the markdown file to the vault if it does not, enqueues the
-file for indexing, and stamps the audit log with the resolved agent
+`memory.create_decision_note(title=..., body=..., tags=[...])`. The
+memory service writes the markdown file to the vault (unless the same
+note is already there), enqueues it for indexing, and stamps the audit log with the resolved agent
 identity. The ingest worker picks up the queue entry, generates
 embeddings, and inserts them into Postgres. From the agent's
 perspective the write returns immediately; the index becomes

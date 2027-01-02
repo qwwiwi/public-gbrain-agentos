@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # compress-warm.sh -- Sonnet compression of WARM memory (decisions.md)
-# Triggers: cron daily, only runs if WARM > 10KB or > 50 summary lines
+# Triggers: cron daily, only runs if WARM >= 4KB or >= 30 summary lines
 # Groups related events into topic-based key facts
 # Fallback: skip if Sonnet unavailable (WARM stays as-is until next run)
 # IMPORTANT: runs claude from /tmp to avoid loading project CLAUDE.md context

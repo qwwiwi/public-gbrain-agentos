@@ -1,10 +1,11 @@
 # inbox-agent URL → type classifier
 #
-# Matched top-down by `save-to-raw.sh`. First match wins. If none match and a
+# For reference: the same rules are written in `hooks/save-to-raw.sh`, which does
+# not read this file. Checked top-down, first match wins. If none match and a
 # URL is present, falls through to `else.url`. If no URL is present at all,
 # uses `else.text`.
 #
-# Edit to add or reorder sources. Patterns are POSIX extended regex applied
+# To add a source, edit `hooks/save-to-raw.sh`. Patterns are POSIX extended regex applied
 # against the first URL in the forwarded message.
 classifiers:
   - if: "youtube.com|youtu.be"

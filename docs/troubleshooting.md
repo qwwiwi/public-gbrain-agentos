@@ -40,9 +40,9 @@ sudo journalctl -u gbrain-ingest-worker -n 100 --no-pager
 
 Common causes:
 
-- **FastEmbed model not downloaded.** First start downloads ~1GB. If the network was flaky, it may have failed silently. Look for `huggingface_hub` errors in the log. Fix: `sudo -u gbrain /opt/gbrain/.venv/bin/python -c "from fastembed import TextEmbedding; TextEmbedding('intfloat/multilingual-e5-large')"` to force the download with visible output.
+- **FastEmbed model not downloaded.** The installer downloads it (about 2 GB) into `/var/lib/gbrain/fastembed`. Look for `huggingface_hub` errors in the log. Fix: run the installer again (`cd /opt/gbrain && sudo bash scripts/install.sh`): it downloads what is missing and stops with a message if it cannot.
 
-- **You wrote the file directly to the filesystem.** The ingest worker is **not** a filesystem watcher — it polls the `embedding_jobs` table, and only `memory_mcp` writes jobs to that table. A file dropped into `${VAULT_ROOT}/50-external/test.md` by hand is invisible to the worker. Fix: either call `memory_mcp.update_document(path=...)` from an authenticated agent, or insert the job manually: `sudo -u gbrain psql -d gbrain -c "INSERT INTO documents(path, body, source_type, agent, scope) VALUES ('<path>', '<body>', 'external', 'admin', '50-external') RETURNING id;"` followed by `INSERT INTO embedding_jobs(doc_id, status) VALUES (<id>, 'pending') ON CONFLICT DO NOTHING;`.
+- **You wrote the file directly to the filesystem.** The ingest worker is **not** a filesystem watcher — it polls the `embedding_jobs` table, and only `memory_mcp` writes jobs to that table. A file dropped into `${VAULT_ROOT}/50-external/test.md` by hand is invisible to the worker. Fix: have an agent write it with one of the `create_*` tools, or insert the note and the job manually: `sudo -u gbrain psql -d gbrain -c "INSERT INTO documents(path, body, source_type, agent, scope) VALUES ('<path>', '<body>', 'external', 'admin', '50-external') RETURNING id;"` followed by `INSERT INTO embedding_jobs(doc_id, status) VALUES (<id>, 'pending') ON CONFLICT DO NOTHING;`.
 
 - **Permissions on the new file.** The `gbrain` user must be able to read the file. Fix: `sudo chown -R gbrain:gbrain ${VAULT_ROOT}`.
 
@@ -75,8 +75,8 @@ After fixing, `sudo systemctl reload caddy` and watch logs.
 1. Is the bot process running locally? Check whatever supervises it (launchd / systemd / manual).
 2. Check bot log: `tail -50 ${INBOX_AGENT_HOME}/logs/bot.log`.
 3. Common: **Privacy ON without the bot being addressed properly.** A privacy-ON bot only sees messages that (a) start with `/command`, (b) are direct DMs, (c) are replies to its own messages, or (d) `@mention` it. If you are forwarding to a group chat where the bot lives, it will not see plain forwards. Either DM the bot directly, or disable privacy with `@BotFather → /setprivacy → Disable` (the bot will see all group messages).
-4. **User not allowlisted.** Check `${INBOX_AGENT_HOME}/config/classifier.yaml` — your `user_id` must be in `allowed_user_ids`. The bot silently ignores everyone else.
-5. **Token wrong.** A bad `TELEGRAM_BOT_TOKEN` makes the bot fail to connect on startup. Bot log will show `Unauthorized: bad token`.
+4. **User not allowlisted.** `grep PRINCE_CHAT_ID ${INBOX_AGENT_HOME}/.env` must show your numeric Telegram id. The bot ignores everyone else.
+5. **Token wrong.** A bad token in `${INBOX_AGENT_HOME}/secrets/telegram-bot-token` makes the bot fail to connect on startup. Bot log will show `Unauthorized: bad token`.
 6. **Network.** The bot polls `api.telegram.org` over HTTPS. If your network blocks it (corporate proxy, etc.), polling fails.
 
 ---
@@ -105,7 +105,7 @@ After fixing, `sudo systemctl reload caddy` and watch logs.
 2. **Is the `.mcp.json` Bearer correct?** `cat ${INBOX_AGENT_HOME}/.claude/.mcp.json | jq '.mcpServers["gbrain-memory"]'`. Confirm the URL matches your VPS (`https://mcp.<your-domain>/memory/mcp` or, without a domain, `http://127.0.0.1:8765/memory/mcp` through the SSH tunnel) and the bearer header is non-empty. If you see literal `${MCP_HOST}` / `${AGENT_TOKEN}` placeholders, re-run `bash scripts/install-local.sh` — `envsubst` did not substitute.
 3. **VPS reachability:** check that the server answers and accepts the token (the token is passed on stdin, not on the command line): `jq -r '"Authorization: " + .mcpServers["gbrain-memory"].headers.Authorization' "$INBOX_AGENT_HOME/.claude/.mcp.json" | curl -sS -o /dev/null -w '%{http_code}\n' -H @- -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' https://mcp.<your-domain>/recall/mcp` (without a domain: `http://127.0.0.1:8765/recall/mcp`, with the SSH tunnel open). `200` – fine. `401` → wrong token. No answer → firewall blocks 443, or the SSH tunnel is not running.
 4. **Did the embedding job run?** On the VPS: `sudo -u gbrain psql -d gbrain -c "SELECT id, status, created_at FROM embedding_jobs ORDER BY id DESC LIMIT 5;"`. A `pending` job that hasn't moved in minutes means the ingest worker is stuck — see "ingest-worker is not embedding new files" above.
-5. **Scope check.** `recall.recent` filters by scope. The hook writes scope `50-external` by default — if your `classifier.yaml` rerouted the URL to `50-knowledge` or `90-inbox`, change the recall call accordingly.
+5. **Scope check.** `recall.recent` filters by scope. The bot always writes to `50-external`.
 
 ---
 
@@ -141,8 +141,8 @@ After fixing, `sudo systemctl reload caddy` and watch logs.
 1. Pull the latest distro: `git pull` (or `rsync` again from your local clone).
 2. Run `sudo bash scripts/install.sh` on the VPS (idempotent — it will reinstall services).
 3. Restart: `sudo systemctl restart gbrain-memory-mcp gbrain-recall-mcp gbrain-swarm-mcp`.
-4. Verify: `grep AuthCaptureMiddleware /opt/gbrain/services/*/server.py` — should match three files.
-5. Verify no fallback: `grep MCP-FALLBACK-TOKEN /opt/gbrain/services/` — should be empty.
+4. Verify: `grep -l AuthCaptureMiddleware /opt/gbrain/services/*/server.py` — should list four files.
+5. Verify no fallback: `grep -r MCP-FALLBACK-TOKEN /opt/gbrain/services/` — should be empty.
 6. Re-run a smoke test from each agent's host. `audit_log.agent` should now reflect the correct identity.
 
 ---
@@ -162,7 +162,7 @@ Common causes:
 
 - **Disk full.** `df -h`. Postgres refuses to start with `<5%` free on the data partition.
 - **Port 5432 in use.** Another Postgres install, or a leftover from a previous attempt. `sudo ss -tlnp | grep 5432`.
-- **`pg_hba.conf` syntax error.** Look for `FATAL` lines mentioning hba.conf. Restore from `/etc/postgresql/16/main/pg_hba.conf.bak.<ts>` if `install.sh` made one.
+- **`pg_hba.conf` syntax error.** Look for `FATAL` lines mentioning hba.conf. The installer does not touch this file: undo your own edit.
 - **Locale missing.** Ubuntu minimal images sometimes lack `en_US.UTF-8`. `sudo locale-gen en_US.UTF-8`, then restart Postgres.
 
 ---
@@ -181,14 +181,17 @@ Capture the printed token, add it to that agent's `.mcp.json` under each MCP ser
 {
   "mcpServers": {
     "gbrain-memory": {
+      "type": "http",
       "url": "https://mcp.example.com/memory/mcp",
       "headers": { "Authorization": "Bearer <token>" }
     },
     "gbrain-recall": {
+      "type": "http",
       "url": "https://mcp.example.com/recall/mcp",
       "headers": { "Authorization": "Bearer <token>" }
     },
     "gbrain-swarm": {
+      "type": "http",
       "url": "https://mcp.example.com/swarm/mcp",
       "headers": { "Authorization": "Bearer <token>" }
     }
@@ -196,7 +199,7 @@ Capture the printed token, add it to that agent's `.mcp.json` under each MCP ser
 }
 ```
 
-Restart the agent. Confirm with one call: `recall.stats()` should succeed.
+Restart the agent. Confirm with one call: `recall(query="test", limit=1)` should succeed.
 
 ---
 
@@ -214,29 +217,28 @@ sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-agent-toke
 
 ## Q: `compile.sh` fills the log with the same file repeatedly
 
-**Cause:** the compile step is failing to write the `compiled_at` marker into the raw file's frontmatter, so the next cron run re-processes it.
+**Cause:** Sonnet gave no answer for the file, or `compiled: true` could not be written into it, so the next cron run takes it again. The shared memory is not involved: this step works only with local files.
 
 **Fix:**
 
 1. Check the actual error in the log: `tail -100 ${INBOX_AGENT_HOME}/logs/compile.log`.
 2. Common causes:
-   - The memory MCP call returned 403 (scope mismatch). Inbox-agent token needs `50-external` and `90-inbox` scopes.
+   - `claude` is not logged in or not found: run `claude` once by hand, check `CLAUDE_BIN` in the crontab line.
    - The raw file is read-only (permission). `chmod u+w` it.
-   - JSON-RPC parse error from a malformed response. Check the memory MCP service logs on the VPS.
 
-3. Manual reset for one stuck file: edit it, add `compiled_at: skip` to frontmatter, save. The compile loop will skip it.
+3. To skip one stuck file: change `compiled: false` to `compiled: true` in its first lines.
 
 ---
 
 ## Q: Daily digest is empty
 
-**Symptoms:** the 07:00 digest arrives but contains no entries.
+**Symptoms:** the 09:00 UTC digest does not come, or it says `No items in last 26h. Inbox-agent is alive.`
 
 **Diagnosis:**
 
-1. Was yesterday actually empty? `recall.recent(scope='50-external', limit=20)` from your coordinator agent should show yesterday's entries.
-2. Time zone mismatch: `daily-digest.sh` uses the local box's TZ to compute "yesterday". If your box is in UTC but you live in UTC+8, "yesterday" starts and ends at unexpected hours. Set `TZ=` in the digest crontab line.
-3. Recall token wrong: `tail ${INBOX_AGENT_HOME}/logs/digest.log` for 401.
+1. The digest is built from local files, not from the shared memory: `find ${INBOX_AGENT_HOME}/compiled -name '*.md' -mtime -1` should list yesterday's notes. If it is empty but `raw/` is not, the compile step is stuck: see above.
+2. The window is the last 26 hours before the run, so the time zone does not matter. To get the digest at another hour, change the crontab line; cron uses the time zone of the computer.
+3. Nothing arrives at all: `tail -50 ${INBOX_AGENT_HOME}/logs/digest.log`, and check that the computer was on at that time.
 
 ---
 
@@ -249,9 +251,12 @@ sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-agent-toke
 3. Drop them from the search index but keep markdown on disk:
 
    ```sql
-   DELETE FROM chunks WHERE doc_id IN (SELECT id FROM documents WHERE path LIKE '${VAULT_ROOT}/archive/%');
-   DELETE FROM documents WHERE path LIKE '${VAULT_ROOT}/archive/%';
+   -- paths in the database start at the vault folder; chunks go with the note
+   DELETE FROM documents
+   WHERE scope IN ('20-daily', '50-external') AND created_at < now() - interval '1 year';
    ```
+
+   Look at the same condition with `SELECT path` first: it must list exactly the files you moved.
 4. Back up the archive folder elsewhere if you want.
 
 Hard-deleting markdown is supported but irreversible. Always back up before pruning.
@@ -295,7 +300,7 @@ Hard-deleting markdown is supported but irreversible. Always back up before prun
 
 **Diagnosis chain:**
 
-1. **Bearer wrong.** Open `~/.claude-lab/<agent-id>/.claude/.mcp.json` and confirm the `Authorization: Bearer <token>` header is the actual token from `scripts/issue-agent-token.py --agent <agent-id> ...` — not the literal `<AGENT_BEARER>` placeholder, not the inbox-agent's token, not another agent's. Each agent has its own.
+1. **Bearer wrong.** Open `~/.claude-lab/<agent-id>/.claude/.mcp.json` and confirm the `Authorization: Bearer <token>` header is the actual token from `scripts/issue-agent-token.py --agent <agent-id> ...` — not the literal `CHANGE_ME` placeholder, not the inbox-agent's token, not another agent's. Each agent has its own.
 2. **Bearer not in DB.** On the VPS: `sudo -u gbrain psql -d gbrain -c "SELECT agent, can_write_scopes, can_read_scopes, revoked_at FROM agent_tokens WHERE agent='<agent-id>';"`. `revoked_at` should be `NULL`. Read scope should include `*` (default) or the scope you are querying.
 3. **Brain unreachable.** Run the reachability command from the section above ("VPS reachability"): `200` – upstream and token work, `401` – wrong or revoked token, no answer – firewall, DNS or Tailscale down.
 4. **Scope mismatch.** A `recall.recent(scope='30-decisions')` call returns nothing if no agent has written to `30-decisions` yet. Try `recall.recent(scope='50-external')` to see at minimum the inbox-agent's forwards.
@@ -307,7 +312,7 @@ Hard-deleting markdown is supported but irreversible. Always back up before prun
 
 **Short answer:** no. That is by design.
 
-**Long answer:** the file at `~/.claude/CLAUDE.md` is global Claude Code conventions (workflow, git, security rules, language preferences) that apply to **every** agent the user runs. It is read-only conventions, not per-agent state. All Path B workspaces include it via `@include` at the top of their own `CLAUDE.md`.
+**Long answer:** the file at `~/.claude/CLAUDE.md` is global Claude Code conventions (workflow, git, security rules, language preferences) that apply to **every** agent the user runs. It is read-only conventions, not per-agent state. Claude Code loads it by itself in every workspace.
 
 Per-agent specifics — the agent's role, owner, scope, hooks, memory layers — live inside the workspace at `~/.claude-lab/<agent-id>/.claude/`. None of that touches the global file.
 
@@ -319,31 +324,30 @@ What you should not do: edit `~/.claude/CLAUDE.md` to add agent-specific rules (
 
 ## Q: Memory rotation cron didn't run for my agent
 
-**Symptoms:** `core/hot/recent.md` keeps growing forever and never rolls into `core/hot/archive/`. `core/warm/decisions.md` has entries older than 14 days that should have moved to `core/MEMORY.md`. `logs/trim-hot.log` is empty or missing.
+**Symptoms:** `core/hot/recent.md` keeps growing forever and never rolls into `core/hot/archive/`. `core/warm/decisions.md` has entries older than 14 days that should have moved to `core/MEMORY.md`. `~/.claude-lab/<agent-id>/logs/trim-hot.log` is empty or missing.
 
 **Diagnosis chain:**
 
-1. **Crontab missing the entry.** `crontab -l | grep <agent-id>`. You should see three lines per agent (one each for `trim-hot.sh`, `rotate-warm.sh`, `compress-warm.sh`). If empty, the install never added them — re-add per the setup.md step 13 snippet.
+1. **Crontab missing the entry.** `crontab -l | grep <agent-id>`. You should see four lines per agent (`rotate-warm.sh`, `trim-hot.sh`, `compress-warm.sh`, `memory-rotate.sh`). The installer only prints them — add them as in setup.md step 13. Each needs `AGENT_WORKSPACE=`.
 2. **Wrong crontab user.** Memory-rotation crons must be installed in **your user's** crontab, not `root`'s. `whoami` and `crontab -l` should both reflect the user who owns `~/.claude-lab/<agent-id>/`. If the entries are in `sudo crontab -l` (root), move them: `sudo crontab -l | grep <agent-id>` then add to your own `crontab -e`.
 3. **Wrong path in cron.** Cron runs with a minimal environment. If the entry references `$INBOX_AGENT_HOME` or `~` without expansion, it silently fails. Use absolute paths: `/Users/<you>/.claude-lab/<agent-id>/.claude/scripts/trim-hot.sh`, not `~/.claude-lab/.../scripts/trim-hot.sh`.
 4. **Script not executable.** `ls -l ~/.claude-lab/<agent-id>/.claude/scripts/*.sh` — every script should have the `x` bit. If not, `chmod +x` them.
 5. **No log entries at all.** Check `tail /var/log/syslog | grep CRON` (Linux) or `tail /var/log/system.log | grep cron` (macOS). If cron is running but the entry never fires, the schedule expression is malformed.
-6. **Per-agent isolation.** Each workspace has its own cron entries. If you have 5 personal agents, you should see 15 lines in `crontab -l`. Do not consolidate them — keep them independent so one agent's failing rotation does not silently take down another's.
+6. **Per-agent isolation.** Each workspace has its own cron entries. If you have 5 personal agents, you should see 20 lines in `crontab -l`. Do not consolidate them — keep them independent so one agent's failing rotation does not silently take down another's.
 
 ---
 
-## Q: `agent-template/install.sh` re-run overwrites my customizations
+## Q: I ran `agent-template/install.sh` again and nothing changed
 
-**Symptoms:** you edited `~/.claude-lab/<agent-id>/.claude/CLAUDE.md` to refine the agent's SOUL, then re-ran `agent-template/install.sh` for that same `<agent-id>` to "update" something — and your edits are gone.
+**Cause:** the installer never overwrites a file that is already in the workspace. It prints `Skipping (exists)` and goes on, so your edits are safe, and so are the old hooks and scripts.
 
-**Cause:** `install.sh` is **idempotent for first-time install only**. For an existing workspace, it does not merge — it re-renders templates over your live files.
+**Fix:** to take a new version of a hook or a script, copy that one file:
 
-**Fix:**
+```bash
+cp agent-template/hooks/stop-hook.sh ~/.claude-lab/<agent-id>/.claude/hooks/
+```
 
-1. Restore from your most recent backup of the workspace (you backed up before re-running, right?).
-2. If no backup, check `~/.claude-lab/<agent-id>/.claude/core/hot/recent.md` and `core/warm/decisions.md` — these are append-only and survive template re-renders.
-3. For future updates: do **not** re-run `install.sh` against an existing workspace. To update the template files (e.g. pick up a new hook), copy only the specific file you want from `agent-template/templates/` after rendering it manually, or do a `diff` first.
-4. To pick up a new memory-rotation script, just copy that one file into `~/.claude-lab/<agent-id>/.claude/scripts/` — no install needed.
+Compare first (`diff`) if you have edited it.
 
 ---
 

@@ -8,7 +8,7 @@ Service unit templates that `scripts/install.sh` renders and installs to `/etc/s
 | `recall-mcp.service.template` | `gbrain-recall-mcp.service` | Read-side MCP (port 8768) |
 | `swarm-mcp.service.template` | `gbrain-swarm-mcp.service` | Inter-agent event bus (port 8766) |
 | `swarm-worker.service.template` | `gbrain-swarm-worker.service` | Delivers swarm messages to agents |
-| `ingest-worker.service.template` | `gbrain-ingest-worker.service` | Vault file indexer |
+| `ingest-worker.service.template` | `gbrain-ingest-worker.service` | Computes search vectors for saved notes |
 | `task-mcp.service.template` | `gbrain-task-mcp.service` | Task board; rendered, but not started by the installer |
 
 ## Placeholders
@@ -32,12 +32,12 @@ It replaces the placeholders, writes each unit to `/etc/systemd/system/`, then e
 
 ## Hardening notes
 
-The units run with a tight sandbox:
+Five units run with a tight sandbox. The sixth, `task-mcp`, has only `NoNewPrivileges` and `PrivateTmp`:
 
 - `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome=yes` — minimum filesystem reach
-- `ReadWritePaths` allow-list only the vault + log + state dirs
+- `ReadWritePaths` allow-list only the vault + log + state dirs (the swarm worker has no access to the vault)
 - `RestrictAddressFamilies` blocks raw sockets
-- `MemoryDenyWriteExecute` for MCP services (workers may JIT, so it's relaxed there)
+- `MemoryDenyWriteExecute` is left out on purpose: Python extensions need such memory when they load
 - `SystemCallFilter=@system-service` deny dangerous syscalls
 - `MemoryMax` caps memory: 3G for recall and the ingest worker (both load the search model, about 2 GB each), 1G for memory and swarm, 512M for the swarm worker. These are ceilings, not what the services normally use
 
@@ -50,10 +50,10 @@ After install:
 ```bash
 systemctl status gbrain-memory-mcp gbrain-recall-mcp gbrain-swarm-mcp gbrain-swarm-worker gbrain-ingest-worker
 journalctl -u gbrain-memory-mcp -n 50 --no-pager
-ss -tlnp | grep -E '876[678]'
+ss -tlnp | grep -E '876[5-8]'
 ```
 
-You should see three sockets listening on 8766 / 8767 / 8768, all owned by `python` processes under the `gbrain` user.
+You should see three sockets listening on 8766 / 8767 / 8768, all owned by `python` processes under the `gbrain` user, and 8765 (Caddy) if you installed without a domain.
 
 ## Troubleshooting
 

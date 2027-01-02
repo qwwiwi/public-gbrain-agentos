@@ -72,7 +72,7 @@ The three services split by verb, not by data. Memory writes facts. Recall reads
 
 ### Hands-on
 
-On paper or in a whiteboard tool, draw the request path for a single `recall` call. Start from "agent decides to ask a question" and end at "agent receives a ranked list of memory hits". Include: which service handles it, where the embedding is computed, what hits Postgres, and what comes back. Aim for five to seven boxes. Compare to the diagram in `architecture.md`. If you missed the embedding step or the identity check, re-read those sections. Then repeat the exercise for a `memory.write_decision` call — the path is shorter, but the identity stamp matters more.
+On paper or in a whiteboard tool, draw the request path for a single `recall` call. Start from "agent decides to ask a question" and end at "agent receives a ranked list of memory hits". Include: which service handles it, where the embedding is computed, what hits Postgres, and what comes back. Aim for five to seven boxes. Compare to the diagram in `architecture.md`. If you missed the embedding step or the identity check, re-read those sections. Then repeat the exercise for a `memory.create_decision_note` call — the path is shorter, but the identity stamp matters more.
 
 ### Check yourself
 
@@ -143,9 +143,9 @@ Write a 150 to 250 line `CLAUDE.md` for the inbox agent you scoped in Milestone 
 
 ## Milestone 5: Deploy — Make It Real
 
-**Concept.** The shared brain runs on a small VPS. Your agents run wherever you do your work — usually a laptop. Secrets stay on the laptop side and are sent to the VPS over an encrypted channel only when needed. The deploy is boring on purpose: clone, install dependencies, configure environment, run migrations, start systemd units, smoke-test. If a step needs a creative decision, the script asks. If it does not, the script just runs.
+**Concept.** The shared brain runs on a small VPS. Your agents run wherever you do your work — usually a laptop. Secrets stay on the laptop side and are sent to the VPS over an encrypted channel only when needed. The deploy is boring on purpose: clone, install dependencies, configure environment, run migrations, start systemd units, smoke-test. The server part asks nothing: what you want to choose (a domain, for example) goes into `.env` first.
 
-You have two ways to deploy. The fast way: run [`scripts/install-local.sh`](../scripts/install-local.sh) from your laptop against a fresh Ubuntu VPS — it walks you through prompts, copies files, sets up systemd, and verifies. The boring way: hand [`AGENT.md`](../AGENT.md) to a Claude Code agent in this repo and let it run the deploy end-to-end, asking you for confirmation on destructive steps.
+You have two ways to deploy. The fast way: run [`scripts/install-vps.sh`](../scripts/install-vps.sh) from your laptop against a fresh Ubuntu 22.04 or 24.04 VPS (`bash scripts/install-vps.sh root@<VPS_IP>`) — it copies the repo, installs the services, and checks that they answer. Then [`scripts/install-local.sh`](../scripts/install-local.sh) sets up the Telegram bot on the laptop itself. The guided way: hand [`AGENT.md`](../AGENT.md) to a Claude Code agent in this repo and let it run the deploy end-to-end, asking you for confirmation on destructive steps.
 
 Either way, the deploy is a one-time event. After that, your day-to-day is just writing to the brain and recalling from it. Resist the urge to keep tweaking the infrastructure once smoke is green — the value is in the notes you accumulate, not in the pipeline that stores them.
 
@@ -160,7 +160,7 @@ One real-world note: a clean install on a fresh VPS is almost always easier than
 
 ### Hands-on
 
-Provision a fresh Ubuntu VPS (any provider with one CPU and 2 GB RAM will do). Run [`scripts/install-local.sh`](../scripts/install-local.sh) from your laptop against it. When it finishes, run [`scripts/smoke-test.sh`](../scripts/smoke-test.sh) and read every line of the output. A green smoke does not mean done — it means the services answered. Now go back to Milestone 3 and actually wire up your inbox source. If smoke fails, read the failing line, open [`troubleshooting.md`](./troubleshooting.md), and resist the urge to ssh in and patch by hand — fix the script, re-run, keep it reproducible.
+Provision a fresh Ubuntu VPS (4 vCPU, 8 GB RAM and 20 GB disk: two copies of the search model take about 4 GB of memory). Run [`scripts/install-vps.sh`](../scripts/install-vps.sh) from your laptop against it. When it finishes, run [`scripts/smoke-test.sh`](../scripts/smoke-test.sh) on the server and read every line of the output. A green smoke does not mean done — it means the services answered. Now go back to Milestone 3 and actually wire up your inbox source. If smoke fails, read the failing line, open [`troubleshooting.md`](./troubleshooting.md), and resist the urge to ssh in and patch by hand — fix the script, re-run, keep it reproducible.
 
 ### Check yourself
 
@@ -176,7 +176,7 @@ Provision a fresh Ubuntu VPS (any provider with one CPU and 2 GB RAM will do). R
 
 1. A second agent has its own filesystem and its own session — local files on agent A are invisible to agent B. You end up with two separate corpora that drift, with no way to merge cleanly.
 2. Hot memory is the current session and the last few hours of activity — fast, lossy, dies on compaction. Warm memory is recent decisions and learnings — surfaces automatically at session start, lives weeks to months.
-3. The memory service serializes writes through the database and stamps each write with the calling agent's identity. Two simultaneous writes both succeed and both are visible in the audit log; nothing is silently overwritten.
+3. The memory service takes a lock for the vault, gives a second note with the same name its own file, and records the calling agent in the audit log. Both writes succeed; nothing is silently overwritten.
 
 **Milestone 2.**
 
@@ -199,7 +199,7 @@ Provision a fresh Ubuntu VPS (any provider with one CPU and 2 GB RAM will do). R
 **Milestone 5.**
 
 1. Tokens grant access to the brain. Keeping them on the laptop means a compromised VPS cannot impersonate every agent — it can only impersonate the services on that VPS.
-2. The smoke test proves the services are running, the database is reachable, auth is configured, and round-trip write-then-read works. It does not prove your inbox source is wired up, your agents have the right tokens, or your backups are running.
+2. The smoke test proves that the services are running, accept the token, list their tools, and that one search works. It does not write anything and does not prove your inbox source is wired up, your agents have the right tokens, or your backups are running.
 3. The install scripts are idempotent — every step checks current state before acting. Re-running picks up where the previous attempt left off and only re-applies steps that have not yet succeeded.
 
 ---

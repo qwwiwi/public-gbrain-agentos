@@ -1,5 +1,7 @@
 # Agent Architecture — Local Files + gbrain
 
+> **What this page is.** A description of the general agent layout, ported from [`public-architecture-claude-code`](https://github.com/qwwiwi/public-architecture-claude-code). It includes parts that are **not in this repository**: the Telegram gateway, the message bus, the script that fills `handoff.md`. What `agent-template/install.sh` really creates is in [SETUP-GUIDE.md](SETUP-GUIDE.md).
+
 No external databases. Only local files and semantic search.
 
 ## Entry Points
@@ -58,7 +60,7 @@ Checkpoints are created on every Claude action and persist across sessions.
 ```
 COLD memory    → Read tool (MEMORY.md, LEARNINGS.md)
 Skills         → Skill tool (shared/skills/)
-gbrain L4  → curl ${MCP_HOST} (or Tailscale IP for multi-VPS)
+gbrain L4      → MCP tools (recall, get, related, recent)
 Web search     → Perplexity / DuckDuckGo
 ```
 
@@ -95,12 +97,8 @@ MEMORY WRITE (parallel, after every message)
     |    - Snippet: 200 chars user + 200 chars agent
     |    - Emergency trim: if >20KB, keep last 600 lines
     |
-    | B. gbrain: synced via Stop hook + daily cron (NOT per-message)
-    |    - Stop hook: runs gbrain-recall-on-start.sh on session end (background)
-    |    - Cron: 06:30 UTC daily (after memory rotation scripts)
-    |    - Uploads HOT (last 10 entries) + WARM (full) as markdown
-    |    - Method: temp_upload -> add_resource to gbrain://notes/
-    |    - Idempotent: same date = same URI = overwrites previous
+    | B. gbrain: nothing is uploaded automatically
+    |    - the agent saves what others need with a tool (create_decision_note, ...)
     |
     v
 REPLY to operator in Telegram (markdown -> HTML, chunked at 4000 chars)
@@ -140,7 +138,7 @@ Gateway (systemd service)
     │ 5. Launch Claude Code (claude -p --resume <session_id>)
     │ 6. Stream progress (real-time status in Telegram: plan, tools, subagents)
     │ 7. Write to HOT (core/hot/recent.md — fcntl lock, 200 char snippets)
-    │ 8. Write to HOT completes (gbrain synced separately via Stop hook + cron)
+    │ 8. Write to HOT completes (nothing goes to gbrain automatically)
     │ 9. Reply in Telegram (markdown → HTML, chunked at 4000 chars)
     ▼
 Claude Code (model)
@@ -158,32 +156,17 @@ Agent A → shared/messages/inbox/{agent-b}
 Agent B → shared/messages/inbox/{agent-a}
 ```
 
-## gbrain (Local Semantic Search)
+## gbrain (shared semantic search)
 
-[gbrain](https://github.com/volcengine/gbrain) -- open-source context database for AI agents. Manages memories, resources, and skills through a filesystem paradigm with tiered context loading.
+The shared memory is the gbrain server from this repository. The agent reaches it through the MCP tools from its `.mcp.json`; its key is in the same file and is sent as `Authorization: Bearer <key>`.
 
-```
-${MCP_HOST} (or Tailscale IP — check ss -tlnp | grep 1933)
-│
-├── Account: {org}
-│   ├── User: claude-code    (own embeddings)
-│   └── User: jarvis         (own embeddings)
-│
-├── Write: batch sync (NOT per-message)
-│   Trigger 1: Stop hook (runs gbrain-recall-on-start.sh on session end)
-│   Trigger 2: Cron 06:30 UTC daily (after memory rotation)
-│   Method:
-│     POST /memory/mcp (create_external_note via JSON-RPC)     → upload markdown
-│     POST /memory/mcp                 → add_resource (indexes + embeds)
-│   Target: gbrain://notes/{agent}-sessions/{YYYY-MM-DD}
-│   Content: last 10 HOT entries + full WARM decisions
-│
-└── Search: when old context needed (>24h)
-    POST ${MCP_HOST}/recall/mcp (JSON-RPC tools/call recall)
-    {"query": "topic", "limit": 10}
-```
+| Direction | What happens |
+|---|---|
+| Session start | the `SessionStart` hook runs `scripts/gbrain-recall-on-start.sh`, which **reads**: it asks recall for the top matches and puts them into `core/hot/recent.md` |
+| Search | the agent calls the `recall` tool |
+| Save | the agent calls a tool such as `create_decision_note` or `append_daily_log` |
 
-Install: `pip install gbrain --upgrade`
+Nothing uploads HOT or WARM to gbrain by itself: what the others must know, the agent saves with a tool.
 
 ## Memory Rotation and Cron
 
@@ -203,9 +186,9 @@ Gateway (every message) -> HOT (recent.md)
   |     flock for safe concurrent access with gateway
   |
   +-- compress-warm.sh (cron 06:00 UTC, Sonnet)
-  |     WARM >10KB -> Sonnet re-compression by topic
+  |     WARM >4KB -> Sonnet re-compression by topic
   |     110 raw entries -> 15-20 key facts
-  |     Skip if <10KB or <50 lines or Sonnet unavailable
+  |     Skip if <4KB and <30 entries, or Sonnet unavailable
   |     Garbage protection: skip if Sonnet returns <3 lines
   |
   +-- rotate-warm.sh (cron 04:30 UTC, bash)
@@ -220,8 +203,7 @@ Gateway (every message) -> HOT (recent.md)
   +-- /reset command (manual, Sonnet)
         Save important context to COLD, start new session
 
-L4     -> gbrain, batch sync via Stop hook + daily cron (06:30 UTC)
-         Method: temp_upload + add_resource to gbrain://notes/
+L4     -> gbrain, written by the agent itself through the MCP tools
 ```
 
 ### Recommended crontab
@@ -233,17 +215,14 @@ L4     -> gbrain, batch sync via Stop hook + daily cron (06:30 UTC)
 # 2. Trim HOT: entries >24h -> Sonnet summary -> WARM
 0 5 * * * /path/to/trim-hot.sh
 
-# 3. Compress WARM: Sonnet re-compression by topic (>10KB only)
+# 3. Compress WARM: Sonnet re-compression by topic (>4KB only)
 0 6 * * * /path/to/compress-warm.sh
 
-# 4. Sync to gbrain: HOT+WARM -> semantic search (bash + curl)
-30 6 * * * /path/to/gbrain-recall-on-start.sh
-
-# 5. Archive COLD: MEMORY.md >5KB -> archive/YYYY-MM.md (bash)
+# 4. Archive COLD: MEMORY.md >5KB -> archive/YYYY-MM.md (bash)
 0 21 * * * /path/to/memory-rotate.sh
 ```
 
-Order: rotate-warm (clear old) -> trim-hot (add new to WARM) -> compress-warm (re-compress) -> gbrain-recall-on-start (upload to L4).
+Order: rotate-warm (clear old) -> trim-hot (add new to WARM) -> compress-warm (re-compress).
 
 ### Gateway commands for memory
 

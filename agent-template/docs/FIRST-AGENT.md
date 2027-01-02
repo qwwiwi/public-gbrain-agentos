@@ -1,5 +1,7 @@
 # Your First Agent
 
+> **What this page is.** A description of the general agent layout, ported from [`public-architecture-claude-code`](https://github.com/qwwiwi/public-architecture-claude-code). It includes parts that are **not in this repository**: the Telegram gateway, the message bus, the script that fills `handoff.md`. What `agent-template/install.sh` really creates is in [SETUP-GUIDE.md](SETUP-GUIDE.md).
+
 Step-by-step guide to creating your first working agent. By the end, you'll have an agent that reviews your code through Telegram.
 
 > **Prerequisites:** Complete steps 1-6 from [SETUP-GUIDE.md](SETUP-GUIDE.md) first.
@@ -88,10 +90,9 @@ Create `~/.claude-lab/reviewer/.claude/core/AGENTS.md`:
 
 ## gbrain (optional)
 
-- URL: ${MCP_HOST} (use Tailscale IP for multi-VPS: check `ss -tlnp | grep 1933`)
-- Key: ~/.claude-lab/shared/secrets/gbrain.key
-- Search: POST ${MCP_HOST}/recall/mcp (JSON-RPC tools/call recall)
-- Sync: Stop hook + cron via gbrain-recall-on-start.sh (see MEMORY.md)
+- Servers and key: `.mcp.json` in this workspace
+- Search: the `recall` tool
+- Save: `create_decision_note`, `append_daily_log` and others (see MEMORY.md)
 ```
 
 ## Step 4: Write USER.md
@@ -187,22 +188,9 @@ claude-code-telegram
 
 ### Option B: Autonomous (Telegram Gateway)
 
-Full-featured: voice messages, progress display, memory:
+Full-featured: voice messages, progress display, memory.
 
-```bash
-# Clone gateway
-git clone https://github.com/your-org/telegram-gateway.git
-cd jarvis-telegram-gateway
-
-# Configure
-cp config.example.json config.json
-# Edit config.json: set bot token, workspace, user ID
-
-# Run
-python3 gateway.py
-```
-
-See [jarvis-telegram-gateway](https://github.com/your-org/telegram-gateway) for details.
+This repository has no such gateway. Use option A, or a gateway of your choice that starts `claude` in the agent's workspace.
 
 ## Step 8: Test It
 

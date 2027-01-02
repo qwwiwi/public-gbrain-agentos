@@ -1,5 +1,7 @@
 # File Structure
 
+> **What this page is.** A description of the general agent layout, ported from [`public-architecture-claude-code`](https://github.com/qwwiwi/public-architecture-claude-code). It includes parts that are **not in this repository**: the Telegram gateway, the message bus, the script that fills `handoff.md`. What `agent-template/install.sh` really creates is in [SETUP-GUIDE.md](SETUP-GUIDE.md).
+
 > **NOTE:** Agent names (`claude-code`, `jarvis`) are examples. Replace with your own.
 
 ## Directory Layout
@@ -18,7 +20,6 @@
     │   ├── secrets/                   ONE folder for all secrets
     │   │   ├── .env                   shared env vars
     │   │   ├── groq-api-key           Groq Whisper API key
-    │   │   ├── gbrain.key         gbrain API key
     │   │   ├── db-service-account.json  database service account
     │   │   └── telegram/
     │   │       ├── bot-token-agent1   per-bot tokens
@@ -60,7 +61,7 @@
     │       ├── agents/                subagent .md definitions
     │       └── scripts/
     │           ├── trim-hot.sh        cron: compress HOT >24h
-    │           ├── compress-warm.sh   cron: compress WARM >10KB
+    │           ├── compress-warm.sh   cron: compress WARM >4KB
     │           ├── rotate-warm.sh     cron: move WARM >14d to COLD
     │           └── memory-rotate.sh   cron: archive COLD >5KB
     │
@@ -85,6 +86,6 @@
 | TOOLS.md (servers) | shared/skills/ |
 | HOT recent.md (journal) | shared/gateway/ |
 | WARM decisions.md | shared/secrets/ |
-| COLD MEMORY.md | gbrain (namespaced) |
+| COLD MEMORY.md | gbrain (by key and folder) |
 | Subagents | |
 | Scripts (per-agent cron) | |

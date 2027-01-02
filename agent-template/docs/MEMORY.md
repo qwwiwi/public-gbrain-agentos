@@ -1,5 +1,7 @@
 # Memory System — 4 Layers
 
+> **What this page is.** A description of the general agent layout, ported from [`public-architecture-claude-code`](https://github.com/qwwiwi/public-architecture-claude-code). It includes parts that are **not in this repository**: the Telegram gateway, the message bus, the script that fills `handoff.md`. What `agent-template/install.sh` really creates is in [SETUP-GUIDE.md](SETUP-GUIDE.md).
+
 ## Overview
 
 ```
@@ -22,7 +24,7 @@
 ├──────────────────────────────────────────┤
 │  L4 SEMANTIC (gbrain)                │
 │  ${MCP_HOST}                           │
-│  NOT in context, curl on demand           │
+│  NOT in context, MCP tools on demand      │
 └──────────────────────────────────────────┘
 ```
 
@@ -51,7 +53,7 @@
 - Contains: conversation journal (every message + response)
 - Written by: Gateway process (auto-write after each interaction)
 - Trim: cron job removes entries older than 24h
-- Always in context via @include
+- NOT loaded at startup; the agent reads it when needed
 - WARNING: without cron, can grow to 80KB+ before trimming. After cron runs, typical size is 8-30 KB
 
 ### HOT Format
@@ -73,15 +75,12 @@
 - Accessed via Read tool when needed
 - Grows indefinitely
 
-### L4 Semantic ([gbrain](https://github.com/volcengine/gbrain))
+### L4 Semantic (gbrain)
 
-- Endpoint: `${MCP_HOST}`
-- NOT loaded at startup
-- Accessed via curl when old context needed (>24h)
-- Each agent has own namespace (User header)
-- Search: `POST ${MCP_HOST}/recall/mcp (JSON-RPC tools/call recall)`
-- Stores embeddings of past conversations
-- Install: `pip install gbrain --upgrade`
+- Endpoint: `${MCP_HOST}/recall/mcp`
+- NOT loaded at startup, except the few matches the `SessionStart` hook puts into `recent.md`
+- The agent calls the `recall` tool when it needs old context
+- The key from `.mcp.json` decides which folders the agent may read
 
 ## Memory Operations (Flush, Compaction, Rotation)
 
@@ -190,7 +189,7 @@ After trim-hot.sh adds new entries to WARM daily, WARM can grow large with raw p
 ```
 
 How it works:
-1. If WARM (`decisions.md`) is under 10 KB or under 50 lines -- skip
+1. If WARM (`decisions.md`) is under 4 KB and has fewer than 30 entries -- skip
 2. Send full WARM content to Sonnet: "group related events into topic-based key facts"
 3. If Sonnet returns fewer than 3 lines -- skip (garbage protection)
 4. Replace WARM content with compressed output
@@ -224,103 +223,33 @@ Script logic (pure bash, no model):
 # 2. Trim HOT: entries >24h -> Sonnet summary -> WARM
 0 5 * * * /path/to/trim-hot.sh
 
-# 3. Compress WARM: Sonnet re-compression by topic (>10KB only)
+# 3. Compress WARM: Sonnet re-compression by topic (>4KB only)
 0 6 * * * /path/to/compress-warm.sh
 
-# 4. Sync to gbrain: HOT+WARM -> semantic search (bash + curl)
-30 6 * * * /path/to/gbrain-recall-on-start.sh
-
-# 5. Archive COLD: MEMORY.md >5KB -> archive/YYYY-MM.md (bash)
+# 4. Archive COLD: MEMORY.md >5KB -> archive/YYYY-MM.md (bash)
 0 21 * * * /path/to/memory-rotate.sh
 ```
 
-Order matters: rotate-warm first (clears old WARM entries), then trim-hot (adds new entries to WARM), then compress-warm (re-compresses if WARM grew too large), then gbrain-recall-on-start (uploads compressed state to gbrain).
+Order matters: rotate-warm first (clears old WARM entries), then trim-hot (adds new entries to WARM), then compress-warm (re-compresses if WARM grew too large).
 
-## gbrain: Triggers and Data Flow
+## gbrain: what goes where
 
-gbrain data is synced via two mechanisms: **batch sync** (recommended) and **real-time push** (optional).
+The shared memory is the gbrain server from this repository. The agent reaches it through the MCP tools from its `.mcp.json`; its key is in the same file and is sent as `Authorization: Bearer <key>`.
 
-### Method 1: Batch sync via cron + Stop hook (recommended)
+| Direction | What happens |
+|---|---|
+| Session start | the `SessionStart` hook runs `scripts/gbrain-recall-on-start.sh`, which **reads**: it asks recall for the top matches and puts them into `core/hot/recent.md` |
+| Search | the agent calls the `recall` tool |
+| Save | the agent calls a tool such as `create_decision_note` or `append_daily_log` |
 
-A shell script (`gbrain-recall-on-start.sh`) collects HOT + WARM memory and uploads to gbrain as a single resource. Runs on two triggers:
-
-| Trigger | When | How |
-|---------|------|-----|
-| **Cron** | Daily at 06:30 UTC (after memory rotation) | `30 6 * * * bash scripts/gbrain-recall-on-start.sh` |
-| **Stop hook** | Every time Claude Code finishes responding | `settings.json` → `hooks.Stop` |
-
-**What the script does:**
-
-```
-1. Health check → gbrain reachable?
-2. Build markdown summary from HOT (last 10 entries) + WARM (full)
-3. POST /memory/mcp (create_external_note via JSON-RPC) → upload markdown as temp file
-4. POST /memory/mcp → add_resource with target URI + wait=true
-5. gbrain indexes content, creates embeddings automatically
-```
-
-**Target URI pattern:** `gbrain://notes/{agent}-sessions/{YYYY-MM-DD}`
-
-**Stop hook configuration** (in `~/.claude/settings.json`):
-
-```json
-{
-  "hooks": {
-    "Stop": [{
-      "matcher": "",
-      "hooks": [{
-        "type": "command",
-        "command": "bash scripts/gbrain-recall-on-start.sh >> /tmp/gbrain-recall-on-start.log 2>&1 &",
-        "timeout": 10
-      }]
-    }]
-  }
-}
-```
-
-**Why batch sync over real-time:** Simpler, no threading issues, no session lifecycle to manage. HOT+WARM already contain compressed context — uploading once per session (or daily) is sufficient for semantic search.
-
-### Method 2: Real-time push from gateway (optional)
-
-Gateway can push to gbrain after **every message** where:
-
-| Source tag | Pushed to OV? | Reason |
-|------------|---------------|--------|
-| `own_text` | Yes | Operator's own words — extract preferences, decisions |
-| `own_voice` | Yes | Same as text (after Groq transcription) |
-| `forwarded` | Yes (with guard) | Third-party content — extract events, NOT user preferences |
-| `external_media` | No | Media only goes to HOT, not OV (avoids pollution) |
-| transcription failed | No | Broken audio — skip to avoid garbage |
-
-**Anti-pollution guards** for forwarded content:
-
-- **Forwarded:** `[extraction hint: this content was FORWARDED ... Do NOT extract as user's own preferences]`
-- **External media:** `[extraction hint: this is external media ... Do NOT extract as user's preferences]`
-
-**Threading model:**
-- Push runs in a **bounded ThreadPoolExecutor** (max 2 workers)
-- Fire-and-forget: does not block message response
-
-### Searching gbrain
-
-Both methods produce embeddings searchable via the same API:
-
-```bash
-curl -X POST "${MCP_HOST}/recall/mcp" \
-  -H "X-API-Key: $KEY" \
-  -H "X-gbrain-Account: $ACCOUNT" \
-  -H "X-gbrain-User: $AGENT" \
-  -d '{"query": "topic", "limit": 10}'
-```
-
-**Note:** `${MCP_HOST}` is the default. For multi-VPS setups, use the Tailscale IP of the server running gbrain (e.g., `100.x.x.x (gbrain MCP via ${MCP_HOST})`).
+Nothing uploads HOT or WARM to gbrain by itself: what the others must know, the agent saves with a tool.
 
 ## Data Priority
 
 1. Real system checks (exec) — ground truth
 2. HOT/WARM (in context) — navigation
 3. COLD (Read tool) — archive
-4. gbrain L4 (curl) — semantic search
+4. gbrain L4 (`recall` tool) — semantic search
 5. Web search (Perplexity) — internet
 
 ## Token Budget

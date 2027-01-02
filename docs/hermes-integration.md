@@ -1,7 +1,7 @@
 # Hermes integration — HMAC auth for gbrain MCP
 
 `public-gbrain-agentos` accepts **two** authentication modes on every MCP
-endpoint (`memory_mcp`, `recall_mcp`, `swarm_mcp`):
+endpoint (`memory_mcp`, `recall_mcp`, `swarm_mcp`, `task_mcp`):
 
 * **Bearer** — existing static-token mode used by all stock agents.
 * **HMAC** — Hermes-compatible per-request signature
@@ -81,17 +81,17 @@ The agent row must already exist in `agent_tokens` (created by
 
 ```bash
 # First issue — refuses to clobber an existing secret.
-sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-hmac-secret.py --agent tyrande
+sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-hmac-secret.py --agent hermes-agent
 
 # Rotate — overwrites the previous secret.
-sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-hmac-secret.py --agent tyrande --rotate
+sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-hmac-secret.py --agent hermes-agent --rotate
 ```
 
 The raw secret is printed **once** on stdout. Capture it immediately:
 
 ```bash
-SECRET=$(sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-hmac-secret.py --agent tyrande)
-echo "$SECRET" >> /etc/gbrain/hmac-secrets.txt  # operator-controlled, mode 0600
+SECRET=$(sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-hmac-secret.py --agent hermes-agent)
+# keep it in a password manager; step 3 puts it into secrets.env
 ```
 
 Exit codes:
@@ -114,7 +114,7 @@ different stored hashes.
 Add to `/etc/gbrain/secrets.env` (read by the systemd units, mode `0600`):
 
 ```
-GBRAIN_HMAC_SECRETS_JSON={"tyrande":"<raw_secret_from_step_2>"}
+GBRAIN_HMAC_SECRETS_JSON={"hermes-agent":"<raw_secret_from_step_2>"}
 HMAC_TIMESTAMP_TOLERANCE_SECONDS=300
 GBRAIN_HMAC_AUTH_ENABLED=1
 ```
@@ -130,7 +130,7 @@ Verify with the doctor:
 ```bash
 # The doctor reads the same environment as the services (secrets.env is root-only).
 sudo sh -c 'cd /opt/gbrain; while IFS= read -r line; do case $line in [A-Z]*=*) export "$line";; esac; done < /etc/gbrain/secrets.env; exec runuser -u gbrain -- .venv/bin/python scripts/gbrain_doctor.py'
-# expect: hmac_secret_health [PASS] 1 HMAC agent(s) healthy: ['tyrande']
+# expect: hmac_secret_health [PASS] 1 HMAC agent(s) healthy: ['hermes-agent']
 ```
 
 ---
@@ -146,17 +146,17 @@ mcp_servers:
   gbrain_memory:
     url: https://mcp.example.com/memory/mcp
     headers:
-      Authorization: "Bearer ${TYRANDE_BEARER}"
+      Authorization: "Bearer ${HERMES_BEARER}"
 
   gbrain_recall:
     url: https://mcp.example.com/recall/mcp
     headers:
-      Authorization: "Bearer ${TYRANDE_BEARER}"
+      Authorization: "Bearer ${HERMES_BEARER}"
 
   gbrain_swarm:
     url: https://mcp.example.com/swarm/mcp
     headers:
-      Authorization: "Bearer ${TYRANDE_BEARER}"
+      Authorization: "Bearer ${HERMES_BEARER}"
 ```
 
 This is the **default-recommended** Hermes integration. It does not
@@ -288,8 +288,8 @@ The swarm worker can sign outbound webhooks with the same scheme. Configure
 per-agent gateway auth via `AGENT_GATEWAY_AUTH` (JSON map):
 
 ```
-AGENT_GATEWAYS={"tyrande":"http://gateway.example/agent","claude":"http://127.0.0.1:8089"}
-AGENT_GATEWAY_AUTH={"tyrande":"hmac:env:TYRANDE_WEBHOOK_HMAC","claude":"bearer:env:GATEWAY_WEBHOOK_TOKEN"}
+AGENT_GATEWAYS={"hermes-agent":"http://gateway.example/agent","claude":"http://127.0.0.1:8089"}
+AGENT_GATEWAY_AUTH={"hermes-agent":"hmac:env:HERMES_WEBHOOK_HMAC","claude":"bearer:env:GATEWAY_WEBHOOK_TOKEN"}
 ```
 
 The first segment selects the mode (`hmac` / `bearer` / `none`); the
@@ -302,13 +302,13 @@ Disable outbound HMAC globally with `GBRAIN_HMAC_OUTBOUND_ENABLED=0`.
 
 ## 8. Rotation
 
-Rotation is staged so the running Hermes client keeps working until the
-new secret is in place.
+The old secret stops working as soon as a new one is issued, so the agent
+is cut off until steps 2 and 3 are done. Pick a quiet moment.
 
 1. **Issue a new secret** on the MCP host:
 
    ```bash
-   sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-hmac-secret.py --agent tyrande --rotate
+   sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-hmac-secret.py --agent hermes-agent --rotate
    ```
 
    The old `hmac_secret_sha256` is overwritten in place; the previous
@@ -371,18 +371,12 @@ confirm by:
    new rows from the HMAC agent, and the server logs should carry
    `HMAC authentication attempted with kill-switch disabled` warnings.
 
-```sql
--- Recent failed HMAC attempts since the kill-switch flipped:
-SELECT created_at, error
-  FROM audit_log
- WHERE error ILIKE '%hmac auth disabled%'
- ORDER BY created_at DESC
- LIMIT 20;
-```
+Requests that fail authentication are not written to `audit_log`; look in
+the log of the service:
 
-(Failed-auth audit rows appear when the calling tool wraps the auth call
-in its error path. If your tools don't audit auth failures yet, rely on
-the server log.)
+```bash
+sudo journalctl -u gbrain-memory-mcp --since '1 hour ago' | grep -i hmac
+```
 
 ---
 
@@ -411,16 +405,12 @@ ticket.
 
 * Env vars: `.env.example` — `HMAC_TIMESTAMP_TOLERANCE_SECONDS`,
   `GBRAIN_HMAC_AUTH_ENABLED`, `GBRAIN_HMAC_SECRETS_JSON`,
-  `GBRAIN_HMAC_OUTBOUND_ENABLED`, `AGENT_GATEWAY_AUTH`,
-  `GBRAIN_PROXY_HMAC_SECRET`.
-* Doctor check: `hmac_secret_health` (11th check, between
-  `bearer_mapping` and `embedding_queue_depth`).
+  `GBRAIN_HMAC_OUTBOUND_ENABLED`, `AGENT_GATEWAY_AUTH`. The sidecar proxy
+  reads `GBRAIN_PROXY_HMAC_SECRET` on the computer where it runs.
+* Doctor check: `hmac_secret_health`.
 * Migration: `migrations/004_hmac_secrets.sql` — nullable additive columns,
   idempotent, validates column types on re-apply.
 * Server middleware: `services/shared/asgi_auth.py::HermesAwareAuthMiddleware`.
 * Shared resolver: `services/shared/auth.py::resolve_request_identity`.
 * Issuer script: `scripts/issue-hmac-secret.py`.
 * Sidecar proxy: `scripts/hermes_signed_proxy.py`.
-
-This change is **public-distro-only**. The production Hermes deployment
-(Tyranda) is not touched by this repo.

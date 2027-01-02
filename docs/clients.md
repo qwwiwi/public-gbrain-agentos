@@ -13,7 +13,7 @@ Bearer-ключ – это длинный секретный пароль аге
 
 ## Claude Code
 
-Нативный путь. Claude Code поддерживает MCP через `.mcp.json` в корне workspace'а – выпустил Bearer, добавил серверы, и тулзы появляются в context window сами.
+Нативный путь. Claude Code поддерживает MCP через файл `.mcp.json` – выпустил Bearer, добавил серверы, и тулзы появляются в context window сами.
 
 1. Выпусти токен на сервере: `sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-agent-token.py --agent <agent-id> --scopes '20-daily,30-decisions,50-external,50-knowledge,70-runbooks,80-error-patterns,90-inbox'` – печатает raw Bearer **один раз**.
 
@@ -50,7 +50,7 @@ Bearer-ключ – это длинный секретный пароль аге
 
    > Блок `gbrain-tasks` добавляй после того, как запустишь сервис задач: установщик его не запускает. Путь `/task/` в шаблоне Caddy уже есть. Порядок – в [task-mcp-integration.md](task-mcp-integration.md).
 
-3. Запусти `claude` в этом workspace'е. Проверь подключение: спроси «вызови `mcp__gbrain-recall__recall` с query=test, limit=1».
+3. Запусти агента: `cd ~/.claude-lab/<agent-id> && claude --mcp-config .claude/.mcp.json`. Проверь подключение: спроси «вызови `mcp__gbrain-recall__recall` с query=test, limit=1».
 4. (Путь B) Если ставишь через `agent-template/install.sh` – шаги 1–3 автоматизированы.
 
 Что доступно: `mcp__gbrain-memory__create_*_note`, `mcp__gbrain-recall__{recall,get,recent,related,stats}`, `mcp__gbrain-swarm__{notify,list_my_pending,ack,...}`, `mcp__gbrain-tasks__{task_*,agent_*}`. Часть из них видна только при `GBRAIN_TOOLS=all`: [таблица инструментов](overview.md#какие-инструменты-видит-агент).

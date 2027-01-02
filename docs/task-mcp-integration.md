@@ -1,6 +1,6 @@
 # Task MCP Integration Guide
 
-Task MCP provides a kanban-style task board and agent registry over MCP (Streamable HTTP transport). It runs as the 5th gbrain service alongside memory, recall, swarm, and ingest.
+Task MCP provides a kanban-style task board and agent registry over MCP (Streamable HTTP transport). It is the fourth MCP service, next to memory, recall and swarm. The installer puts it on the server but does not start it.
 
 ## Quick start
 
@@ -11,10 +11,10 @@ sudo bash /opt/gbrain/scripts/migrate.sh
 # 2. Install systemd unit
 # scripts/install.sh has already installed it: then only run the last line.
 # Without the installer:
-cp systemd/task-mcp.service.template /etc/systemd/system/gbrain-task-mcp.service
+sudo cp systemd/task-mcp.service.template /etc/systemd/system/gbrain-task-mcp.service
 # Replace {{SERVICE_USER}}, {{INSTALL_DIR}}, {{ETC_DIR}} in the unit file
-systemctl daemon-reload
-systemctl enable --now gbrain-task-mcp
+sudo systemctl daemon-reload
+sudo systemctl enable --now gbrain-task-mcp
 
 # 3. Verify
 curl -s -X POST http://127.0.0.1:8769/mcp \
@@ -37,7 +37,7 @@ Same dual Bearer + HMAC model as other gbrain services:
 
 ### Write scope
 
-Task write operations (create, update, start, review, done, block, reopen) require the `10-tasks` scope in `can_write_scopes`:
+Task write operations (create, update, start, review, done, block, reopen) and `agent_heartbeat` require the `10-tasks` scope in `can_write_scopes`. The folder `60-tasks` is for notes and does not give this right:
 
 ```bash
 # Add task write scope to an existing agent token
@@ -53,19 +53,19 @@ Read operations (task_get, task_list, task_history, agent_status, agent_list) ne
 
 ## MCP client config
 
-Add to your agent's `.mcp.json`:
+Add to `mcpServers` in your agent's `.mcp.json`, next to the other three:
 
 ```json
-{
-  "gbrain-tasks": {
-    "type": "http",
-    "url": "http://<gbrain-host>:8769/mcp",
-    "headers": {
-      "Authorization": "Bearer <your-agent-token>"
-    }
+"gbrain-tasks": {
+  "type": "http",
+  "url": "<BRAIN_URL>/task/mcp",
+  "headers": {
+    "Authorization": "Bearer <your-agent-token>"
   }
 }
 ```
+
+`<BRAIN_URL>` is `https://<DOMAIN>`, or `http://127.0.0.1:8765` without a domain (with the SSH tunnel open). Port 8769 itself answers on the server only.
 
 ## Tools (13 total)
 
@@ -101,16 +101,15 @@ new --> progress --> review --> done (terminal)
 blocked   blocked   progress (reopen/reject)
  |
  v
-new (reopen)
+new (reopen) or progress (start)
 ```
 
 ## CLI wrapper
 
-`scripts/task-board-gbrain.sh` provides a shell interface for task operations:
+`scripts/task-board-gbrain.sh` provides a shell interface for task operations. It talks to port 8769 directly, so run it on the server; from another computer open a tunnel first: `ssh -N -L 8769:127.0.0.1:8769 <user>@<server>`.
 
 ```bash
 export GBRAIN_TOKEN="<your-agent-token>"
-export TASK_MCP_HOST="<gbrain-host>"
 
 # List tasks
 ./scripts/task-board-gbrain.sh my-tasks --agent my-agent

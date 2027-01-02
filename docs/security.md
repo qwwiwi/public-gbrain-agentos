@@ -12,11 +12,11 @@ What this system protects, what it does not, and how to keep an unintentional mi
 - One address is public on purpose: `/` of the Caddy gateway answers the words `gbrain MCP gateway`, for a browser check or an uptime monitor. It shows no version, no paths and nothing about your notes.
 - Caddy + Let's Encrypt provides TLS for all public-facing traffic. Bearer tokens never traverse plain HTTP in normal operation.
 - Postgres is reachable only on localhost (`pg_hba.conf` default in Ubuntu's `postgresql-16` package). Services authenticate to it with a password.
-- The vault is filesystem-owned by the `gbrain` system user, mode 750. Only `gbrain` and root can read.
+- The notes belong to the `gbrain` system user, and the services may write only to the vault, their logs and their state folder. The installer does not hide the vault from other users of the same server: if there are any, run `sudo chmod 750 /opt/gbrain/vault`.
 
 **What is NOT protected:**
 
-- **The admin agent token has full power.** It can issue new tokens for any agent with any scopes, read every vault entry, and write into any folder. Treat it like a root SSH key.
+- **The admin agent token has full power.** It reads every note, writes into any folder, changes tasks and sends messages. (New tokens are issued by a script with access to the database, not with this token.) Treat it like a root SSH key.
 - **The Postgres password has full power.** Anyone with Postgres-superuser-equivalent access can `DROP TABLE`, alter the schema, or read tokens (the sha256 column does not protect against a chosen-prefix attack if the password is leaked).
 - **A compromised local workstation owns its agent tokens.** The inbox-agent token lives in `${INBOX_AGENT_HOME}/.claude/.mcp.json` — if your laptop is stolen and unlocked, the attacker can write into `50-external` and `90-inbox`.
 - **The brain VPS is a single point of failure.** No HA, no read replicas, no geo-redundancy. If the VPS is compromised, the attacker has everything.
@@ -74,6 +74,10 @@ The change applies from the next request. For a new token, name the rights when 
 
 An agent that only receives messages still gets them without any right: the worker marks a delivery as done when the receiver accepts it. It needs `swarm` to call `ack` itself, or to work through `list_my_pending`.
 
+`ack` closes only a delivery addressed to the caller. For someone else's it changes nothing and answers `acked: false`, whatever rights the token has.
+
+A folder name is not enough for the task board: `60-tasks` is a folder for notes, `10-tasks` is the right to the board.
+
 **Revoke:**
 
 ```bash
@@ -101,7 +105,7 @@ Earlier MCP server versions read the `Authorization` header inside the tool hand
 
 The fallback path in those versions was an `MCP-FALLBACK-TOKEN` env variable. If no header arrived, the call was attributed to a single fallback agent. Result: every other agent looked like the fallback agent in the audit log, in the `agent` column of `documents`, in the `from_agent` column of `delivery_outbox`. Six agents could all be writing, but `audit_log` would show them all as one.
 
-This distribution ships with `AuthCaptureMiddleware` in `memory_mcp/server.py`, `recall_mcp/server.py`, and `swarm_mcp/server.py`. The middleware:
+This distribution ships with `AuthCaptureMiddleware` in the `server.py` of all four services (memory, recall, swarm, task). The middleware:
 
 1. Runs at the ASGI layer (before FastMCP's HTTP app).
 2. Reads `Authorization` from `scope['headers']`.
@@ -114,9 +118,9 @@ To verify the middleware is in place:
 
 ```bash
 grep -l 'AuthCaptureMiddleware' services/*/server.py
-# Should list: memory_mcp/server.py, recall_mcp/server.py, swarm_mcp/server.py
+# Should list: memory_mcp, recall_mcp, swarm_mcp, task_mcp
 
-grep -l 'MCP-FALLBACK-TOKEN\|FALLBACK-AGENT' services/
+grep -rl 'MCP-FALLBACK-TOKEN\|FALLBACK-AGENT' services/
 # Should be empty.
 ```
 
@@ -185,7 +189,7 @@ The bot token from BotFather is a shared secret. Anyone with the token can imper
 - Never logged. The compile and digest scripts do not echo it.
 - Never committed.
 
-The `TELEGRAM_USER_ID` (your numeric ID) is not secret — anyone who has ever DM'd a public bot has exposed theirs. But the allowlist in `classifier.yaml` is what enforces "only my forwards are processed". If you accidentally remove the allowlist, anyone who knows the bot username can spam the inbox-agent and have their messages stored in your vault. Verify the allowlist after any config change.
+Your numeric Telegram id is not secret — anyone who has ever DM'd a public bot has exposed theirs. It is the allowlist: `PRINCE_CHAT_ID` in `${INBOX_AGENT_HOME}/.env` is the one person whose messages the bot processes. Do not set it to `0`: that lets anyone who knows the bot's name put messages into your vault.
 
 If you suspect the bot token leaked:
 
@@ -207,7 +211,9 @@ ORDER BY ts DESC
 LIMIT 50;
 ```
 
-If you see writes from an agent you do not expect, or scope violations (`result_status = 403`), investigate immediately — either rotate the token or revoke it.
+If you see writes from an agent you do not expect, investigate immediately — either rotate the token or revoke it.
+
+Refused writes to a folder are not in the table; they are in the log of the service: `journalctl -u gbrain-memory-mcp | grep 'cannot write'`.
 
 Recall calls are NOT in `audit_log` by default (read-only, high volume). If you need read auditing, modify `services/recall_mcp/` to write a separate `recall_log` table.
 

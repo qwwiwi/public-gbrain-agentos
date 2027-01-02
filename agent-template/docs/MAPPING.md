@@ -1,5 +1,7 @@
 # File Mapping -- OpenClaw vs Claude Code vs Our Architecture
 
+> **What this page is.** A description of the general agent layout, ported from [`public-architecture-claude-code`](https://github.com/qwwiwi/public-architecture-claude-code). It includes parts that are **not in this repository**: the Telegram gateway, the message bus, the script that fills `handoff.md`. What `agent-template/install.sh` really creates is in [SETUP-GUIDE.md](SETUP-GUIDE.md).
+
 How three systems name and use the same concepts. Use this to understand where each file comes from and why we chose our structure.
 
 ## Identity Files

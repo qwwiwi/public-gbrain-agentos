@@ -18,14 +18,14 @@ bash install.sh
 
 The installer asks for agent identity, operator profile, and **gbrain
 connection** (`MCP_HOST`, `AGENT_BEARER`, `AGENT_SCOPES`). It renders templates,
-copies scripts and hooks, writes `.mcp.json`, and optionally symlinks the
-shared skills bundle from `../skills/`.
+copies scripts and hooks, writes `.mcp.json`, and, if you agree, links the
+shared skills from `../skills/`.
 
 Then:
 
 ```bash
 source ~/.claude-lab/<agent-id>/.claude/agent.env
-claude --project ~/.claude-lab/<agent-id>/.claude
+cd ~/.claude-lab/<agent-id> && claude --mcp-config .claude/.mcp.json
 ```
 
 See [docs/SETUP-GUIDE.md](docs/SETUP-GUIDE.md) for the full walkthrough.

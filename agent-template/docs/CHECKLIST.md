@@ -1,5 +1,7 @@
 # New Agent Checklist
 
+> **What this page is.** A description of the general agent layout, ported from [`public-architecture-claude-code`](https://github.com/qwwiwi/public-architecture-claude-code). It includes parts that are **not in this repository**: the Telegram gateway, the message bus, the script that fills `handoff.md`. What `agent-template/install.sh` really creates is in [SETUP-GUIDE.md](SETUP-GUIDE.md).
+
 > **NOTE:** `jarvis` is an example name. Replace with your own agent name.
 
 ## 1. Create Workspace
@@ -59,7 +61,7 @@ Edit `~/.claude-lab/shared/gateway/config.json`:
 ## 5. Create Systemd Service
 
 ```bash
-sudo cat > /etc/systemd/system/jarvis-gateway.service << 'EOF'
+sudo tee /etc/systemd/system/jarvis-gateway.service >/dev/null << 'EOF'
 [Unit]
 Description=JARVIS Telegram Gateway
 After=network.target
@@ -81,13 +83,9 @@ sudo systemctl enable jarvis-gateway
 sudo systemctl start jarvis-gateway
 ```
 
-## 6. Setup gbrain Namespace
+## 6. Connect gbrain
 
-```bash
-GBRAIN_BEARER=$(cat ~/.claude-lab/shared/secrets/gbrain.key)
-# gbrain auto-creates namespace on first write
-# Just ensure the key file exists
-```
+Issue a key for the agent on the gbrain server and put it into `.mcp.json` of the workspace: [clients.md](../../docs/clients.md). `agent-template/install.sh` does the second part for you.
 
 ## 7. Setup Cron Jobs
 
@@ -95,7 +93,7 @@ GBRAIN_BEARER=$(cat ~/.claude-lab/shared/secrets/gbrain.key)
 # Order matters! rotate-warm first, then trim-hot, then compress-warm
 30 4 * * * /path/to/scripts/rotate-warm.sh      # 04:30 -- move WARM >14d to COLD
 0 5 * * * /path/to/scripts/trim-hot.sh           # 05:00 -- compress HOT >24h -> WARM (Sonnet)
-0 6 * * * /path/to/scripts/compress-warm.sh      # 06:00 -- re-compress WARM >10KB (Sonnet)
+0 6 * * * /path/to/scripts/compress-warm.sh      # 06:00 -- re-compress WARM >4KB (Sonnet)
 0 21 * * * /path/to/scripts/memory-rotate.sh     # 21:00 -- archive COLD >5KB
 ```
 

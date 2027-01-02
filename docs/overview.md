@@ -46,13 +46,13 @@
 | **Persistent vault** | Plain markdown на диске VPS. 12 папок-scope'ов (10-strategy, 10-system, 20-daily, 20-metrics, 30-decisions, 40-projects, 50-external, 50-knowledge, 60-tasks, 70-runbooks, 80-error-patterns, 90-inbox). Не теряется при `/clear`, `/compact` или смерти сессии. |
 | **Гибридный recall** | Семантический поиск (FastEmbed multilingual-e5-large, 1024-dim) + лексический FTS (Postgres tsvector), слиты через Reciprocal Rank Fusion, переранжированы по типу и свежести. Один MCP-вызов `recall(query, limit=N)` – получаешь top-N релевантных markdown'ов с метаданными. |
 | **Scoped write API** | 6 типов нот: decisions, runbooks, error-patterns, daily logs, external, handoff. Каждая идёт в свою папку с frontmatter, sha256-дедупликацией и audit_log. Scope-based RBAC: ключ агента открывает на запись только те папки, которые ты перечислил при выпуске. |
-| **Inter-agent шина** | swarm_mcp: notify, list_my_pending, ack, broadcast, escalate. Любой агент будит другого через `notify(to_agent, payload)` – swarm worker раз в 5 секунд проверяет очередь и делает POST на webhook listener целевого агента (`AGENT_GATEWAYS` env). Два готовых receiver-pattern: Claude Code (через jarvis-channel plugin) и Hermes Agent (через локальный aiohttp listener + launchd). Полный flow и шаблоны: [INTER-AGENT-WEBHOOKS.md](INTER-AGENT-WEBHOOKS.md). |
+| **Inter-agent шина** | swarm_mcp: notify, list_my_pending, ack, broadcast, escalate. Любой агент будит другого через `notify(to_agent, payload)`, а подтвердить получение (`ack`) может только получатель. Swarm worker раз в 5 секунд проверяет очередь и делает POST на webhook listener целевого агента (`AGENT_GATEWAYS` env). Два готовых receiver-pattern: Claude Code (через jarvis-channel plugin) и Hermes Agent (через локальный aiohttp listener + launchd). Полный flow и шаблоны: [INTER-AGENT-WEBHOOKS.md](INTER-AGENT-WEBHOOKS.md). |
 | **Tasks state machine** | task_mcp: `new → progress → review → done` (+ `blocked`). task_history (audit trail), agent heartbeat с metadata (host/role/model/version). 13 MCP-тулов покрывают весь жизненный цикл. Установщик ставит сервис, но не запускает: [task-mcp-integration.md](task-mcp-integration.md). |
 | **Identity и audit** | Каждый агент – Bearer-токен в `agent_tokens` (sha256 stored, raw printed once). ASGI middleware `AuthCaptureMiddleware` кладёт identity в ContextVar – no silent fallback. Каждая запись logged в `audit_log`: `ts`, `agent`, `tool`, `args_summary`, `result_status`. Чтение через recall туда не пишется. |
 | **HMAC dual-auth** | Параллельный путь аутентификации для Hermes Agent: `X-Hermes-Signature` + `X-Hermes-Timestamp` поверх HMAC-SHA256(`<timestamp>.<body>`). Constant-time compare, 5-минутный tolerance. Same scopes, same RBAC. |
 | **Telegram inbox** | Локальный бот пересылает форварды и ссылки в vault с dual-write (raw/ локально для приватного, brain удалённо для retrievable). Daily digest cron в 09:00 UTC. Голосовые из коробки не разбираются: скилл `groq-voice` подключается отдельно. |
-| **Memory hooks (Путь B)** | Stop hook записывает каждую сессию в `hot/recent.md`. SessionStart hook поднимает топ-N последних entries в context window. PreCompact hook сохраняет summary до автокомпакта Claude Code. Cron-ротация `hot → warm → cold` (14 дней TTL). |
-| **Agent generator (Путь B)** | `agent-template/install.sh` – один Bash-скрипт спрашивает 8 параметров (agent id, role, owner, MCP host, model, ...) и собирает полный Claude Code workspace со слойной памятью и `.mcp.json` уже подключённым к мозгу. Запускай столько раз, сколько агентов нужно. |
+| **Memory hooks (Путь B)** | Stop hook после каждого ответа дописывает его начало (200 знаков) в `hot/recent.md`. SessionStart hook ищет в общей памяти и кладёт найденное туда же. PreCompact hook сохраняет копию `recent.md` до автокомпакта Claude Code. Cron-ротация `hot → warm → cold` (14 дней TTL). |
+| **Agent generator (Путь B)** | `agent-template/install.sh` – один Bash-скрипт спрашивает про агента (имя, роль, характер, модель), про тебя (имя, часовой пояс, язык) и про подключение (адрес gbrain, ключ, папки) и собирает полный Claude Code workspace со слойной памятью и `.mcp.json` уже подключённым к мозгу. Запускай столько раз, сколько агентов нужно. |
 
 ## Какие инструменты видит агент
 
@@ -179,8 +179,8 @@ sudo systemctl restart gbrain-memory-mcp gbrain-recall-mcp gbrain-swarm-mcp
 
 **Дополнительно для Пути B:**
 - Папка `~/.claude-lab/<agent-id>/` на каждого агента (install-скрипт создаёт)
-- Возможность запустить Claude Code с project-флагом (`claude --project ~/.claude-lab/<agent-id>/.claude`)
-- Per-workspace crontab entries (install добавляет 3 строки на агента)
+- Запуск агента из его папки: `cd ~/.claude-lab/<agent-id> && claude --mcp-config .claude/.mcp.json`
+- Строки crontab на каждого агента: install печатает четыре, ты добавляешь их через `crontab -e`
 
 **Аккаунты:**
 - Telegram-аккаунт (для общения с inbox-ботом)
@@ -206,16 +206,20 @@ sudo systemctl restart gbrain-memory-mcp gbrain-recall-mcp gbrain-swarm-mcp
 ```
 public-gbrain-agentos/
   AGENT.md                главный вход — кормишь Claude Code агенту
-  README.md               этот файл
+  README.md               главная страница
+  VERSION                 номер версии, единственное место
+  CHANGELOG.md            что изменилось в каждой версии
   LICENSE                 Apache 2.0
   .env.example            все env-переменные с комментариями
   .gitignore
   pyproject.toml          метаданные пакета + зависимости
-  requirements.txt        зафиксированные версии
+  requirements.txt        зависимости с допустимыми версиями
 
   docs/
     architecture.md       глубокое погружение в систему
     setup.md              ручная установка step-by-step (Путь A + Путь B)
+    upgrading.md          как обновить установленный gbrain
+    RELEASING.md          как выпустить новую версию (для мейнтейнеров)
     security.md           threat model, ротация токенов, exposure rules
     troubleshooting.md    FAQ по типичным ошибкам
     hermes-integration.md walkthrough Hermes Agent + HMAC + sidecar proxy
@@ -224,6 +228,9 @@ public-gbrain-agentos/
     clients.md            подключение Claude Code, Codex, Hermes и других
     faq.md                частые вопросы
     INTER-AGENT-WEBHOOKS.md как агенты будят друг друга
+    walkthrough.md        рассказ о системе простыми словами (англ.)
+    LEARNING-PATH.md      как разобраться в ней по шагам (англ.)
+    sources-map.md        технологии и замены для них (англ.)
 
   services/
     shared/               auth, db, audit, config, hmac_sign, asgi_auth
@@ -235,6 +242,7 @@ public-gbrain-agentos/
 
   migrations/             SQL-схема (001-006)
   tests/                  pytest, smoke + unit
+  samples/                примеры файлов памяти агента
 
   vault-template/         12 папок + READMEs + шаблоны нот
                           (10-strategy, 20-daily, 30-decisions, ...)
@@ -242,8 +250,8 @@ public-gbrain-agentos/
   inbox-agent/            локальный бот + dual-write hook + cron'ы
 
   agent-template/         (только Путь B) генератор персональных workspace'ов
-    install.sh            интерактивный: спрашивает agent id, role, owner,
-                          MCP host, model — даёт готовый workspace
+    install.sh            интерактивный: спрашивает про агента, про тебя
+                          и подключение — даёт готовый workspace
     templates/            *.template для CLAUDE.md, rules.md, mcp.json,
                           USER.md, decisions.md
     scripts/              memory-rotate.sh, trim-hot.sh, rotate-warm.sh,

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# inbox-agent compile cron: every 6h, summarize uncompiled raw/ items with Sonnet.
+# inbox-agent compile cron: every 15 min, summarize uncompiled raw/ items with Sonnet.
 # Walks ${INBOX_AGENT_HOME}/raw/, finds files with `compiled: false`,
 # writes compiled version to ${INBOX_AGENT_HOME}/compiled/<type>/<slug>.md,
 # flips raw frontmatter to `compiled: true`.

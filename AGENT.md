@@ -145,17 +145,17 @@ If the user is undecided after reading this section, default to Path A and expli
               +-------------------------------------------------+
 ```
 
-**The 3 MCP services:**
+**The 3 MCP services** (a fourth, `task_mcp` on 8769, is installed but not started: `docs/task-mcp-integration.md`):
 
 | Service | Port | Purpose | Scopes it writes |
 |---|---|---|---|
-| `memory_mcp` | 8767 | Write tools: create decision, runbook, error-pattern, external note, daily log entry | 20-daily, 30-decisions, 50-external, 50-knowledge, 70-runbooks, 80-error-patterns, 90-inbox |
-| `recall_mcp` | 8768 | Read tools: recall (hybrid search), recent, related, get-by-id, stats | none (read-only) |
-| `swarm_mcp` | 8766 | Inter-agent event bus: notify, ack, list-pending, broadcast | none (writes to `outbox` table only) |
+| `memory_mcp` | 8767 | Write tools: create decision, runbook, error-pattern, external note, daily log entry | 20-daily, 30-decisions, 50-external, 70-runbooks, 80-error-patterns, 90-inbox |
+| `recall_mcp` | 8768 | Read tools: recall (hybrid search), recent, related, get by path, stats | none (read-only) |
+| `swarm_mcp` | 8766 | Inter-agent event bus: notify, ack, list-pending, broadcast | none (writes to the `delivery_outbox` table only) |
 
 **Auth:** each agent gets a Bearer token. Token sha256 is stored in `agent_tokens.token_sha256`. Each request's `Authorization: Bearer <token>` header is captured by `AuthCaptureMiddleware` and the token resolves to an agent identity with scoped write permissions. No header → 401. No silent fallback. Ever. **In Path B, each personal agent workspace gets its own distinct Bearer** — never share tokens between agents.
 
-**Recall:** hybrid search combines (a) pgvector cosine over FastEmbed `multilingual-e5-large` (1024-dim) embeddings stored per chunk in `chunks.embedding` and (b) Postgres full-text search over `chunks.content_tsv` / `documents.body_tsv`. Results are fused with Reciprocal Rank Fusion (RRF), then re-ranked by temporal decay and a source_weights map (e.g. `80-error-patterns` × 3.0, `90-inbox` × 0.5).
+**Recall:** hybrid search combines (a) pgvector cosine over FastEmbed `multilingual-e5-large` (1024-dim) embeddings stored per chunk in `chunks.embedding` and (b) Postgres full-text search over `chunks.content_tsv`. Results are fused with Reciprocal Rank Fusion (RRF), then re-ranked by age and by a weight per note type (error patterns × 3.0, decisions × 2.0, daily log left out).
 
 ---
 
@@ -251,9 +251,9 @@ Only if the user picked Path B, ask these on top:
         - `researcher-agent` (recall-only): empty write scopes
     - **Read scopes**: default `*` (all). Only restrict if the user is explicit.
 
-11. **Model** the workspace runs under. Default `claude-sonnet-4.6` for most roles, `claude-opus-4.7` for coordinator. This is recorded in `CLAUDE.md` for context, not technically enforced (the user chooses at runtime).
+11. **Model** the workspace runs under: `opus` (the script's default) or `sonnet`. It is recorded in `core/AGENTS.md` for context, not technically enforced (the user chooses when starting `claude`).
 
-If the user says "just give me the defaults" → create one `coordinator-agent` workspace with coordinator scopes and `claude-opus-4.7` model. Tell them they can add more agents later with `bash agent-template/install.sh`.
+If the user says "just give me the defaults" → create one `coordinator-agent` workspace with coordinator scopes and the `opus` model. Tell them they can add more agents later with `bash agent-template/install.sh`.
 
 Store the answers in a local variables block at the top of your working notes. Do not write them anywhere persistent yet.
 
@@ -282,6 +282,8 @@ Use `rsync` over SSH. Target directory `/opt/gbrain/` (the default `INSTALL_DIR`
 ```bash
 ssh <USER>@<VPS_IP> "sudo apt-get update && sudo apt-get install -y rsync"
 ```
+
+If `<USER>` is not `root`, add `--rsync-path='sudo rsync'` after `-avz`: `/opt` belongs to `root` (needs `sudo` without a password on the server).
 
 ```bash
 rsync -avz \
@@ -355,7 +357,7 @@ ssh <USER>@<VPS_IP> "cd /opt/gbrain && sudo bash scripts/smoke-test.sh"
 
 This script sends a `tools/list` JSON-RPC call to the `/mcp` endpoint of the memory, recall and swarm services with the admin Bearer token, expects a tool list from each and exits 0 on full pass. `sudo` is needed to read the token.
 
-If smoke-test fails, do not move on. The most common cause is `AuthCaptureMiddleware` not loaded — verify `services/memory_mcp/server.py` and `services/recall_mcp/server.py` both have the middleware (they should, in this distro; if not, the repo is broken).
+If smoke-test fails, do not move on. The most common cause is `AuthCaptureMiddleware` not loaded — verify that `grep -l AuthCaptureMiddleware services/*/server.py` lists all four services (they should, in this distro; if not, the repo is broken).
 
 ### Step 5a: Check the public address (skip if there is no domain)
 
@@ -493,8 +495,8 @@ crontab -l
 
 The crontab installs:
 
-- `*/15 * * * *` — `compile.sh`: process new entries from local `raw/` into structured notes, dual-write to memory MCP
-- `0 9 * * *` — `daily-digest.sh`: build yesterday's digest, send to the user's Telegram (09:00 UTC)
+- `*/15 * * * *` — `compile.sh`: turn new entries from local `raw/` into structured notes in local `compiled/`
+- `0 9 * * *` — `daily-digest.sh`: build a digest of the last 26 hours, send to the user's Telegram (09:00 UTC)
 
 ### Step 10: End-to-end smoke test
 
@@ -537,7 +539,7 @@ You collected the list in section 5.2 question 10. Re-confirm the final list wit
 - `<role>` (1 line)
 - `<write-scopes>` (comma-separated)
 - `<read-scopes>` (default `*`)
-- `<model>` (default `claude-sonnet-4.6` or `claude-opus-4.7`)
+- `<model>` (`opus` or `sonnet`)
 - `<owner-name>` (same across all agents — the user)
 
 Tell the user how many workspaces you are about to create and the total disk footprint (each workspace is ~5–15 MB before any logs accumulate).
@@ -551,15 +553,16 @@ cd ~/public-gbrain-agentos
 bash agent-template/install.sh
 ```
 
-The script is **interactive**. It will prompt for:
+The script is **interactive**; an empty answer takes the default. It asks, in this order:
 
-- **agent id** → enter `<agent-id>`
-- **role description** → enter `<role>`
-- **owner name** → enter `<owner-name>`
+- **agent name** → enter `<agent-id>` (the folder name is the answer in lower case with hyphens)
+- **role**, **one-sentence description**, **character** → from `<role>`
+- **primary model**, **research model**, **subagents** → enter `<model>`, then defaults
+- **your name** → enter `<owner-name>`; then form of address, time zone, response and commit language, budget limit, GitHub name
 - **MCP host** → enter the user's brain URL: `https://<DOMAIN>` with a domain, otherwise `http://127.0.0.1:8765` through the SSH tunnel (the template generates all 3 entries from one host base).
-- **agent bearer token** → leave **blank** for now. You will fill it in step 15.
-- **model** → enter `<model>`
-- **install dir** → default `~/.claude-lab/<agent-id>`; confirm.
+- **agent bearer token** → leave **blank** for now; the script writes `CHANGE_ME`. You will fill it in step 15.
+- **agent scopes** → enter `<write-scopes>` without spaces
+- **proceed?** → yes; **link all shared skills?** → ask the user
 
 The script will:
 
@@ -567,8 +570,8 @@ The script will:
 2. Render each `*.template` file with the user's answers using a `sed_i` helper that works on both macOS and Linux.
 3. Copy hook shell scripts (`stop-hook.sh`, `session-start-hook.sh`, `precompact-hook.sh`) into `hooks/` and `chmod +x` them.
 4. Copy memory-rotation scripts (`memory-rotate.sh`, `trim-hot.sh`, `rotate-warm.sh`, `compress-warm.sh`, `gbrain-recall-on-start.sh`) into `scripts/` and `chmod +x` them.
-5. Write `.mcp.json` from `agent-template/templates/mcp.json.template`, leaving the `Authorization: Bearer <AGENT_BEARER>` placeholder in place.
-6. Print the path to the new workspace and the next step (issue token + fill `.mcp.json`).
+5. Write `.mcp.json` from `agent-template/templates/mcp.json.template`, with `Authorization: Bearer CHANGE_ME` when the token was left blank.
+6. Write `agent.env` (address and token for the start hook) and print the path to the workspace and the next steps.
 
 Repeat for each agent in the list. If any pass fails — STOP and debug. Do not move on with a half-installed workspace.
 
@@ -606,20 +609,23 @@ For a recall-only agent (e.g. `researcher-agent`) `<write-scopes>` is empty and 
 
 ### Step 15: Fill the Bearer into the workspace `.mcp.json`
 
-For each agent, edit `~/.claude-lab/<agent-id>/.claude/.mcp.json` and replace the `<AGENT_BEARER>` placeholder with the actual token. The file should look like:
+For each agent, replace `CHANGE_ME` with the actual token in two files: `~/.claude-lab/<agent-id>/.claude/.mcp.json` and `agent.env` next to it (the start hook reads that one). `.mcp.json` should look like:
 
 ```json
 {
   "mcpServers": {
     "gbrain-memory": {
+      "type": "http",
       "url": "https://<DOMAIN>/memory/mcp",
       "headers": { "Authorization": "Bearer <ACTUAL_TOKEN>" }
     },
     "gbrain-recall": {
+      "type": "http",
       "url": "https://<DOMAIN>/recall/mcp",
       "headers": { "Authorization": "Bearer <ACTUAL_TOKEN>" }
     },
     "gbrain-swarm": {
+      "type": "http",
       "url": "https://<DOMAIN>/swarm/mcp",
       "headers": { "Authorization": "Bearer <ACTUAL_TOKEN>" }
     }
@@ -627,7 +633,7 @@ For each agent, edit `~/.claude-lab/<agent-id>/.claude/.mcp.json` and replace th
 }
 ```
 
-Then `chmod 600` the file.
+Then `chmod 600` both files.
 
 ### Step 16: Set up per-workspace crontab entries
 
@@ -637,29 +643,32 @@ Each workspace ships its own memory-rotation scripts. They need cron entries app
 WORKSPACE=~/.claude-lab/<agent-id>/.claude
 (crontab -l 2>/dev/null; cat <<EOF
 # memory rotation for <agent-id>
-0 * * * *  /bin/bash -lc "$WORKSPACE/scripts/trim-hot.sh         >> $WORKSPACE/logs/trim-hot.log 2>&1"
-30 3 * * * /bin/bash -lc "$WORKSPACE/scripts/rotate-warm.sh      >> $WORKSPACE/logs/rotate-warm.log 2>&1"
-0 4 * * 0  /bin/bash -lc "$WORKSPACE/scripts/compress-warm.sh    >> $WORKSPACE/logs/compress-warm.log 2>&1"
+30 4 * * * AGENT_WORKSPACE=$WORKSPACE bash $WORKSPACE/scripts/rotate-warm.sh
+0 5 * * * AGENT_WORKSPACE=$WORKSPACE bash $WORKSPACE/scripts/trim-hot.sh
+0 6 * * * AGENT_WORKSPACE=$WORKSPACE bash $WORKSPACE/scripts/compress-warm.sh
+0 21 * * * AGENT_WORKSPACE=$WORKSPACE bash $WORKSPACE/scripts/memory-rotate.sh
 EOF
 ) | crontab -
 
 crontab -l | grep "<agent-id>"
 ```
 
-You should see three new lines per agent. If the user has many agents (say 5), the crontab grows but stays manageable. Do not bundle multiple agents into a single cron line — keep them independent so one agent's failing rotation does not silently take down another's.
+You should see four new lines per agent (and the comment above them). If the user has many agents (say 5), the crontab grows but stays manageable. Do not bundle multiple agents into a single cron line — keep them independent so one agent's failing rotation does not silently take down another's.
 
 ### Step 17: Verify the workspace boots and recalls
 
 For each agent:
 
 ```bash
-claude --project ~/.claude-lab/<agent-id>/.claude
+source ~/.claude-lab/<agent-id>/.claude/agent.env
+cd ~/.claude-lab/<agent-id>
+claude --mcp-config .claude/.mcp.json
 ```
 
-(Or whatever invocation the user's `claude` CLI version uses to point at a project directory.) Expected behaviour:
+Start it from `~/.claude-lab/<agent-id>`, not from `.claude` inside it: that is how Claude Code finds `.claude/settings.json` (hooks) and `.claude/CLAUDE.md`. Expected behaviour:
 
 1. The CLI opens without errors.
-2. The SessionStart hook (`hooks/session-start-hook.sh`) runs and writes a fresh top-of-handoff entry.
+2. The SessionStart hook (`hooks/session-start-hook.sh`) runs: `logs/hooks.log` gets a `session started` line and, once the brain has notes, `core/hot/recent.md` a `[gbrain-recall]` block.
 3. The first turn loads CLAUDE.md, `core/rules.md`, `core/warm/decisions.md`, `core/hot/handoff.md` — confirm by asking the agent: "What is your role?". It should answer with the role you set in step 12.
 4. Ask the agent: "Recall recent entries from scope 50-external." The agent should call `recall.recent` against the brain and return results (at minimum, the URL forwarded in Path A step 10).
 
@@ -676,7 +685,7 @@ This step is optional and **per-agent**. Skip it for agents that do not need the
 If the user wants `<agent-id>` reachable via Telegram (e.g. a personal Telegram bot that talks to their coordinator agent):
 
 1. Create a separate bot via `@BotFather` (one bot per agent — never share tokens between agents).
-2. Wire a webhook gateway to forward messages from that bot to `claude --project ~/.claude-lab/<agent-id>/.claude --resume`.
+2. Wire a webhook gateway to forward messages from that bot to `claude --mcp-config .claude/.mcp.json --resume`, started in `~/.claude-lab/<agent-id>`.
 3. Add the new bot's user_id to the workspace's allowlist (in `core/rules.md` or a dedicated `secrets/allowlist`).
 
 The full webhook gateway setup is out of scope for this AGENT.md — point the user at `agent-template/docs/MULTI-AGENT.md` for a reference pattern (typically a small Python daemon under `launchd` on macOS or `systemd` on Linux).
@@ -770,9 +779,9 @@ For each agent in the user's list:
 
 - [ ] Workspace exists: `ls ~/.claude-lab/<agent-id>/.claude/` shows `CLAUDE.md`, `core/`, `hooks/`, `scripts/`, `.mcp.json`.
 - [ ] `.mcp.json` has all three gbrain entries (memory / recall / swarm), each with that agent's Bearer (not the placeholder, not the inbox-agent token, not another agent's token).
-- [ ] `claude --project ~/.claude-lab/<agent-id>/.claude` opens without errors and reports the role you set.
+- [ ] `claude --mcp-config .claude/.mcp.json`, started in `~/.claude-lab/<agent-id>`, opens without errors and reports the role you set.
 - [ ] From inside that agent, `recall.recent(scope='50-external')` returns results (at minimum, the URL forwarded in Path A step 10).
-- [ ] `crontab -l | grep <agent-id>` shows three rotation entries (trim-hot, rotate-warm, compress-warm).
+- [ ] `crontab -l | grep <agent-id>` shows four rotation entries (rotate-warm, trim-hot, compress-warm, memory-rotate).
 - [ ] Per-agent token is in `agent_tokens` with the right scopes: `sudo -u gbrain psql -d gbrain -c "SELECT agent, can_write_scopes FROM agent_tokens WHERE agent='<agent-id>' AND revoked_at IS NULL;"`.
 
 Once all are checked, tell the user: "Deployment complete. The brain is running on `<VPS_IP>`, the inbox-agent is running locally, end-to-end capture is verified, and N personal agent workspaces are ready under `~/.claude-lab/`."
@@ -781,7 +790,7 @@ Once all are checked, tell the user: "Deployment complete. The brain is running 
 
 ## 12. After done — point the user at next steps
 
-**For ongoing operations** (backups, log rotation, token rotation, upgrading services): read `docs/setup.md` section "Ongoing operations".
+**For ongoing operations** (backups, log rotation, token rotation): read `docs/setup.md` section "Ongoing operations". For a newer version: `docs/upgrading.md`; `cat /opt/gbrain/VERSION` shows the installed one.
 
 **For understanding the system in depth:** read `docs/architecture.md`. The "Agent workspace layer" section covers Path B workspaces specifically — how the 4-layer memory model (CLAUDE.md / rules.md / decisions.md / handoff.md → MEMORY.md / LEARNINGS.md / TOOLS.md on demand) glues to the shared brain via hooks.
 
@@ -797,7 +806,7 @@ Once all are checked, tell the user: "Deployment complete. The brain is running 
 
 **For adding new ingestion skills** (Telegram channels, RSS feeds, a custom API source): read `skills/README.md`.
 
-**For changing recall behaviour** (source weights, decay constants): read `docs/architecture.md` section "Recall — source weights and temporal decay" and edit `services/recall_mcp/source_weights.py`. Restart `gbrain-recall-mcp` after changes.
+**For changing recall behaviour** (source weights, decay constants): read `docs/architecture.md` section "Recall — hybrid search, RRF, decay, source_weights" and edit `services/recall_mcp/source_weights.py`. Restart `gbrain-recall-mcp` after changes.
 
 **For security operations** (revoking tokens, rotating Postgres password, regenerating Caddy certs): read `docs/security.md`.
 

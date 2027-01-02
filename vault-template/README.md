@@ -1,6 +1,6 @@
 # Vault template
 
-This directory is a **template** for the shared vault that all your agents read from and write to. On a fresh install, `scripts/install.sh` copies this tree to `${INSTALL_DIR}/vault/` and initializes it as a git repository (so changes are auditable).
+This directory is a **template** for the shared vault that all your agents read from and write to. `scripts/install.sh` does **not** copy it: on the server it creates an empty `${INSTALL_DIR}/vault/`, and each folder appears there with its first note. Use this tree to see what goes where.
 
 ## Layout
 
@@ -18,7 +18,7 @@ The vault uses a Johnny-Decimal style numeric prefix to keep folders sortable an
 | `50-knowledge/` | Compiled artifacts, documentation for other agents | inbox-agent, coordinator-agent |
 | `60-tasks/` | Task-board snapshots, archived task histories | coordinator-agent |
 | `70-runbooks/` | How-to playbooks: deploy, rollback, incident response | coder-agent, reviewer-agent |
-| `80-error-patterns/` | Incidents + fixes (recall weight 3.0×) | every agent |
+| `80-error-patterns/` | Incidents + fixes (recall weight of the type 3.0×) | every agent |
 | `90-inbox/` | Handoffs between agents, state-machine messages | every agent |
 
 ## How indexing works
@@ -32,9 +32,9 @@ The `ingest_worker` service is **not** a filesystem watcher. The canonical write
 
 The ingest worker then pops the job, splits the body into chunks (word-window, currently `WINDOW_SIZE_DEFAULT=500` / `OVERLAP_DEFAULT=50`; token-aware chunking is a follow-up), computes a 1024-dim FastEmbed `multilingual-e5-large` vector per chunk, and upserts rows into `chunks` (one per slice) keyed by `(doc_id, position)` with `chunk_hash` for idempotent re-runs.
 
-Read-side queries (`recall_mcp.recall(...)`) combine vector cosine similarity over `chunks.embedding`, full-text rank over `documents.body_tsv`, and a scope weight. `80-error-patterns/` carries weight `3.0` so past incidents bubble to the top — this is the most useful signal for «have we hit this before?».
+Read-side queries (`recall_mcp.recall(...)`) combine vector cosine similarity over `chunks.embedding`, full-text rank over `chunks.content_tsv`, and a weight per note type. Notes of type `error-pattern` carry weight `3.0` so past incidents bubble to the top — this is the most useful signal for «have we hit this before?».
 
-> **Note:** files dropped directly onto the filesystem (`vim vault/30-decisions/foo.md`) will **not** appear in recall — there is no inotify watcher. Use `memory_mcp.update_document(path=...)` instead, or insert an `embedding_jobs` row by hand. See `docs/troubleshooting.md`.
+> **Note:** files dropped directly onto the filesystem (`vim vault/30-decisions/foo.md`) will **not** appear in recall — there is no inotify watcher. Save notes with the `create_*` tools. A file you already put there by hand gets into the index when you pass its text to `update_document(path=..., body=...)` (visible with `GBRAIN_TOOLS=all`; not for `30-decisions/` and `80-error-patterns/`, which cannot be edited). See `docs/troubleshooting.md`.
 
 ## File naming convention
 
@@ -69,17 +69,11 @@ related: []
 
 ## Adding new folders
 
-Do **not** add folders ad hoc. If you genuinely need a new top-level scope:
-
-1. Pick a numeric prefix that fits the conceptual band (10 = strategic, 20 = ops, 30 = decisions, 40 = projects, 50 = external/knowledge, 60 = tasks, 70 = runbooks, 80 = errors, 90 = inbox).
-2. Create the folder with `.gitkeep` and `README.md` describing purpose + typical author.
-3. Update this README's table.
-4. Update `services/recall_mcp/source_weights.py` if the new folder needs a non-default weight.
-5. Commit as a decision in `30-decisions/`.
+The list of folders is fixed in the code. A new top-level folder needs a change in `services/shared/path_guard.py` (`ALLOWED_SCOPES`) and in this table, and a note type with its own weight needs a line in `services/recall_mcp/source_weights.py`.
 
 ## Git workflow
 
-The vault is a git repository inside the install dir. `scripts/vault-autosync.sh` commits and pushes on a cron schedule (default every 10 min). If you want a self-hosted git remote, set `VAULT_GIT_REMOTE` in `.env`.
+The installer does not make the vault a git repository. If you want a history of changes, run `git init` in the vault yourself and commit on a schedule. Back up the database too: [docs/setup.md](../docs/setup.md).
 
 ## See also
 
