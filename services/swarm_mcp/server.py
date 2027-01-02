@@ -150,11 +150,15 @@ async def notify(
 
 @_gated_tool("ack")
 async def ack(task_id: str, ctx: Any = None) -> dict[str, Any]:
-    """Acknowledge a delivery — moves status to acked. Idempotent."""
+    """Acknowledge a delivery addressed to you — moves status to acked. Idempotent.
+
+    ``acked`` is false when nothing changed: the delivery is already closed,
+    does not exist, or is addressed to another agent.
+    """
     pool = await _get_pool()
     caller = await _resolve_changer(ctx, pool)
     async with pool.acquire() as conn:
-        ok = await outbox.mark_acked(conn, task_id)
+        ok = await outbox.mark_acked(conn, task_id, to_agent=caller)
     await log_audit(pool, caller, "ack", {"task_id": task_id, "ok": ok}, "ok", 0)
     return {"task_id": task_id, "acked": ok}
 

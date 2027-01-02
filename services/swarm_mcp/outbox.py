@@ -87,15 +87,26 @@ async def fetch_due(
     )
 
 
-async def mark_acked(conn: asyncpg.Connection, task_id: str) -> bool:
-    """Mark row as acked. Returns True if a row was updated."""
+async def mark_acked(
+    conn: asyncpg.Connection, task_id: str, to_agent: str | None = None
+) -> bool:
+    """Mark row as acked. Returns True if a row was updated.
+
+    Args:
+        conn: Database connection.
+        task_id: Delivery to close.
+        to_agent: Close it only if it is addressed to this agent. Required for
+            calls made on behalf of an agent; the delivery worker leaves it out.
+    """
+    recipient = "" if to_agent is None else " AND to_agent = $2"
+    params = [task_id] if to_agent is None else [task_id, to_agent]
     result = await conn.execute(
-        """
+        f"""
         UPDATE delivery_outbox
         SET status = 'acked', updated_at = now()
-        WHERE task_id = $1 AND status IN ('pending', 'sent', 'ack_missing')
+        WHERE task_id = $1 AND status IN ('pending', 'sent', 'ack_missing'){recipient}
         """,
-        task_id,
+        *params,
     )
     rowcount = int(result.split()[-1]) if result.startswith("UPDATE ") else 0
     if rowcount > 0:

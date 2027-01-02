@@ -120,7 +120,9 @@ def _require_write(agent_ctx: AgentContext) -> None:
     """Raise PermissionError if agent lacks task write scope."""
     if not check_write_scope(agent_ctx, TASKS_WRITE_SCOPE):
         raise PermissionError(
-            f"Agent {agent_ctx.agent!r} lacks write scope {TASKS_WRITE_SCOPE!r}"
+            f"Agent {agent_ctx.agent!r} lacks write scope {TASKS_WRITE_SCOPE!r}, "
+            f"the right to the task board ('60-tasks' is a notes folder and does "
+            f"not give it)"
         )
 
 

@@ -190,3 +190,57 @@ async def test_task_read_passes_with_permission(
     await _call(tasks, tool, TASK_READS[tool])
 
     assert reached
+
+
+class _Delivery:
+    """A connection to an outbox holding one delivery from alice to bob."""
+
+    def __init__(self) -> None:
+        self.status = "pending"
+
+    async def __aenter__(self) -> "_Delivery":
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        return None
+
+    async def execute(self, sql: str, task_id: str, *recipient: str) -> str:
+        if recipient:
+            assert "to_agent = $2" in sql
+        if task_id != "alice::bob::1" or recipient not in ((), ("bob",)):
+            return "UPDATE 0"
+        self.status = "acked"
+        return "UPDATE 1"
+
+
+@pytest.mark.parametrize(
+    ("caller", "scopes", "closed"),
+    [
+        ("bob", (["swarm"], ["*"]), True),
+        ("alice", (["swarm"], ["*"]), False),
+        ("carol", (["*"], ["*"]), False),
+    ],
+    ids=["recipient", "sender", "someone-else-with-all-rights"],
+)
+async def test_only_the_recipient_closes_a_delivery(
+    monkeypatch: pytest.MonkeyPatch, caller: str, scopes: Scopes, closed: bool
+) -> None:
+    _serve(monkeypatch, swarm, scopes, {})
+    pool = await swarm._get_pool()
+    pool.row["agent"] = caller
+    delivery = _Delivery()
+    monkeypatch.setattr(pool, "acquire", lambda: delivery)
+
+    answer = await _call(swarm, "ack", {"task_id": "alice::bob::1"})
+
+    assert answer == {"task_id": "alice::bob::1", "acked": closed}
+    assert delivery.status == ("acked" if closed else "pending")
+
+
+async def test_task_refusal_says_which_right_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    # '60-tasks' is a notes folder and '10-tasks' the task board: the names are
+    # easy to mix up, so the refusal has to tell them apart.
+    _tasks(monkeypatch, (["60-tasks"], ["60-tasks"]))
+
+    with pytest.raises(PermissionError, match=r"10-tasks.*task board.*60-tasks"):
+        await _call(tasks, "task_create", {"title": "t"})
