@@ -22,7 +22,7 @@ For maintainers. The version number lives in one place, the file `VERSION`. The 
    bash scripts/sanitize-check.sh
    ```
 
-5. On a clean server: a new install, and an upgrade from the previous release. After each, `cat /opt/gbrain/VERSION` shows the new number and `cd /opt/gbrain && sudo bash scripts/smoke-test.sh` passes.
+5. On a clean server: a new install, and an upgrade from the previous release that starts with `scripts/backup.sh` as in `docs/upgrading.md`. Put that copy back once with its `restore.sh`. After each, `cat /opt/gbrain/VERSION` shows the new number and `cd /opt/gbrain && sudo -u gbrain bash scripts/smoke-test.sh` passes.
 6. Merge the pull request into `main`.
 7. Tag the merged commit and publish the release with the text of this version from `CHANGELOG.md`:
 

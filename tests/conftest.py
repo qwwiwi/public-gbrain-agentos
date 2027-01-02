@@ -54,7 +54,7 @@ def _postgres_bin() -> Path | None:
 def postgres() -> Iterator[dict[str, str]]:
     """A private empty Postgres for the tests that need real SQL.
 
-    Yields the ``PG*`` variables that reach it. It listens on a socket in a
+    Yields the ``PG*`` variables that reach it and a ``PATH`` with its programs. It listens on a socket in a
     temporary folder only and is removed afterwards. Skipped where Postgres is
     not installed or may not run (it refuses to start as root).
     """
@@ -74,6 +74,9 @@ def postgres() -> Iterator[dict[str, str]]:
             check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60,
         )
         try:
-            yield {"PGHOST": folder, "PGUSER": "postgres", "PGDATABASE": "postgres"}
+            yield {
+                "PGHOST": folder, "PGUSER": "postgres", "PGDATABASE": "postgres",
+                "PATH": f"{binaries}:{os.environ['PATH']}",
+            }
         finally:
             subprocess.run([*server, "-m", "immediate", "stop"], capture_output=True, timeout=60)

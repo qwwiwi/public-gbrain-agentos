@@ -206,7 +206,7 @@ def test_agent_led_install_sets_up_the_domain(tmp_path: Path) -> None:
     )
     # Answers as the user gave them; ssh and sudo run the command here.
     shims = (
-        'ssh() { shift; eval "$1"; }\nsudo() { "$@"; }\nexport -f sudo\n'
+        'ssh() { shift; eval "$1"; }\nsudo() { [ "$1" = -u ] && shift 2; "$@"; }\nexport -f sudo\n'
         f"curl() {{ echo \"$@\" >> '{tmp_path}/curl.log'; }}\n"
         "getent() { :; }\n"
     )

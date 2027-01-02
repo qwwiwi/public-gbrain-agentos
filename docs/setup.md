@@ -122,10 +122,10 @@ The installer runs it as its last step. To run it again, on the VPS:
 
 ```bash
 cd /opt/gbrain
-sudo bash scripts/smoke-test.sh
+sudo -u gbrain bash scripts/smoke-test.sh
 ```
 
-`sudo` is needed to read the admin token. A pass ends with `all 3 services healthy` (memory, recall, swarm); for recall it also prints `recall search OK`.
+`sudo -u gbrain` runs it as the service user, who may read the admin token. A pass ends with `all 3 services healthy` (memory, recall, swarm); for recall it also prints `recall search OK`.
 
 A line with `http=401` means the token in `/opt/gbrain/secrets/admin.token` no longer works: remove that file and run the installer again. Any other `[smoke FAIL]` line names the service: read its log with `journalctl -u gbrain-<name>-mcp -n 100`.
 
@@ -493,13 +493,15 @@ Repeat steps 11–14 for every additional agent the user wants. Each one is inde
 
 **Revoking an agent.** `sudo -u gbrain /opt/gbrain/.venv/bin/python /opt/gbrain/scripts/issue-agent-token.py --agent <name> --revoke`.
 
-**Backing up the vault.** The vault is `${VAULT_ROOT}`. `rsync` it to wherever you keep backups, daily.
-
-**Backing up Postgres.** Required. Messages, tasks, agent tokens and the audit log exist only in the database, and there is no command that rebuilds the database from the notes. On the server:
+**Backing up.** Required. Messages, tasks, agent tokens and the audit log exist only in the database, and there is no command that rebuilds the database from the notes. On your computer, in the project folder:
 
 ```bash
-sudo -u postgres pg_dump gbrain | gzip > "gbrain-$(date +%F).sql.gz"
+ssh <USER>@<VPS_IP> 'sudo bash -s' < scripts/backup.sh
 ```
+
+It copies the database, the notes, the settings and the keys into a folder in `/var/backups/gbrain/` on the server, checks the copy and prints where it is. If it prints `NO COPY WAS MADE`, the reason is in the line above. Old copies are not deleted: look at them with `sudo ls /var/backups/gbrain` now and then.
+
+Download a copy from time to time: one that lies on the same server is lost together with it. To put a copy back, run `sudo bash /var/backups/gbrain/<folder>/restore.sh` on the server and then the installer.
 
 **Version and upgrading.** `cat /opt/gbrain/VERSION` shows what is installed. No such file means an install from before version 0.2.0. Steps, backup included: [upgrading.md](upgrading.md) (in Russian).
 

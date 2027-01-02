@@ -21,6 +21,8 @@ BROKEN = {
     "system python for the Telegram session script": re.compile(
         r"(?<![/.\w-])python3?\s+session_string_generator\.py"
     ),
+    # The script and the .env it reads belong to the service user.
+    "smoke test as root": re.compile(r"\bsudo\s+(?!-u\s)[^|;&\"]*smoke-test\.sh"),
     "system python for the webhook listener, which needs aiohttp": re.compile(
         r"ExecStart=/usr/bin/python3 \S*webhook_listener|<string>/usr/bin/python3</string>"
     ),

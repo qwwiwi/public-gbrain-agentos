@@ -352,10 +352,10 @@ Common failures and fixes are in `docs/troubleshooting.md`. Do not guess — rea
 ### Step 5: Run the smoke test from the VPS itself
 
 ```bash
-ssh <USER>@<VPS_IP> "cd /opt/gbrain && sudo bash scripts/smoke-test.sh"
+ssh <USER>@<VPS_IP> "cd /opt/gbrain && sudo -u gbrain bash scripts/smoke-test.sh"
 ```
 
-This script sends a `tools/list` JSON-RPC call to the `/mcp` endpoint of the memory, recall and swarm services with the admin Bearer token, expects a tool list from each and exits 0 on full pass. `sudo` is needed to read the token.
+This script sends a `tools/list` JSON-RPC call to the `/mcp` endpoint of the memory, recall and swarm services with the admin Bearer token, expects a tool list from each and exits 0 on full pass. `sudo -u gbrain` runs it as the service user, who may read the token.
 
 If smoke-test fails, do not move on. The most common cause is `AuthCaptureMiddleware` not loaded — verify that `grep -l AuthCaptureMiddleware services/*/server.py` lists all four services (they should, in this distro; if not, the repo is broken).
 
@@ -365,7 +365,7 @@ Run these from **your** machine, not from the VPS:
 
 ```bash
 curl -fsS https://<DOMAIN>/
-ssh <USER>@<VPS_IP> "cd /opt/gbrain && sudo env MCP_BASE=https://<DOMAIN> bash scripts/smoke-test.sh"
+ssh <USER>@<VPS_IP> "cd /opt/gbrain && sudo -u gbrain env MCP_BASE=https://<DOMAIN> bash scripts/smoke-test.sh"
 ```
 
 The first must print `gbrain MCP gateway`, the second must report all 3 services healthy. A certificate or connection error → check `journalctl -u caddy -n 50` on the VPS, the DNS record and ports 80/443. Do not continue until both pass.
