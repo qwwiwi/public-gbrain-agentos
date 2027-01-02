@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_install_without_domain import INSTALL, REPO_ROOT, _section
+from tests.test_install_without_domain import INSTALL, REPO_ROOT, _caddy_step, _section
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="bash not installed")
 
@@ -47,6 +47,8 @@ class Server:
         self.install, self.etc = root / "opt", root / "etc"
         self.repo = root / "clone"
         self.psql_log = root / "psql.log"
+        self.caddy = root / "caddy"
+        self.gateway = self.caddy / "Caddyfile.d" / "gbrain.caddy"
         for directory in (self.install, self.etc, self.repo):
             directory.mkdir()
         self.env_file = self.install / ".env"
@@ -59,10 +61,11 @@ class Server:
             + STUBS
             + f"REPO_ROOT='{repo or self.install}' INSTALL_DIR='{self.install}'\n"
             + f"ETC_DIR='{self.etc}' PSQL_LOG='{self.psql_log}'\n"
-            + _section("2. Loading .env", "3. apt packages")
+            + _section("2. Loading .env", "3. apt packages").replace("/etc/caddy", str(self.caddy))
             + _section("7. postgres", "8. secrets.env")
             + _section("8. secrets.env", "9. migrations")
             + 'echo "USED DOMAIN=$DOMAIN DB=$PG_DATABASE"\n'
+            + 'echo "USED EMAIL=$ACME_EMAIL"\n'
         )
 
     def sql(self) -> str:
@@ -348,3 +351,141 @@ def test_private_name_list_is_not_deployed(tmp_path: Path, copy: str) -> None:
 
     assert (server / "services" / "new.py").exists()
     assert not (server / ".sanitize-private").exists()
+
+
+# The gateway file as versions before 0.2.0 made it, here for "example.com".
+OLD_GATEWAY = """\
+# gbrain MCP gateway — path-based routing
+mcp.{example.com} {
+    tls {you@example.com}
+
+    @memory path /memory/*
+    handle @memory {
+        reverse_proxy 127.0.0.1:8767
+    }
+}
+"""
+# The braces made it useless, so whoever used a domain took them out.
+OLD_GATEWAY_REPAIRED = OLD_GATEWAY.replace("{example.com}", "example.com").replace(
+    "{you@example.com}", "you@example.com"
+)
+OLD_SETTINGS = "DOMAIN=example.com\nACME_EMAIL=you@example.com\n"
+
+
+@pytest.mark.parametrize("gateway", [OLD_GATEWAY, OLD_GATEWAY_REPAIRED], ids=["made", "repaired"])
+@pytest.mark.parametrize("settings", ["on-the-computer", "on-the-server", "nowhere"])
+def test_upgrade_keeps_the_address_of_an_old_bare_domain(
+    server: Server, gateway: str, settings: str
+) -> None:
+    """Agents have https://mcp.example.com saved; nobody has to edit a file."""
+    server.gateway.parent.mkdir(parents=True)
+    server.gateway.write_text(gateway, encoding="utf-8")
+    server.env_file.write_text("MY_KEY=1\n", encoding="utf-8")
+    if settings == "on-the-computer":  # the old installer did not save it on the server
+        (server.repo / ".env").write_text(OLD_SETTINGS, encoding="utf-8")
+    elif settings == "on-the-server":
+        server.env_file.write_text("MY_KEY=1\nexport " + OLD_SETTINGS, encoding="utf-8")
+
+    for _ in range(2):  # the second run must not add one more "mcp."
+        out = server.run_install(server.repo)
+        assert "USED DOMAIN=mcp.example.com DB=" in out
+        assert "USED EMAIL=you@example.com" in out
+        saved = server.env_file.read_text(encoding="utf-8")
+        assert saved.count("DOMAIN=") == 1 and "\nDOMAIN=mcp.example.com\n" in saved
+        assert saved.startswith("MY_KEY=1\n")
+
+    rendered = _caddy_step(server.caddy, "mcp.example.com", "you@example.com")
+    assert rendered == server.gateway
+    server.run_install(server.repo)
+    assert server.values(server.env_file)["DOMAIN"] == "mcp.example.com"
+
+
+@pytest.mark.parametrize(
+    ("gateway", "domain"),
+    [
+        (OLD_GATEWAY.replace("{example.com}", "{mcp.example.com}"), "mcp.example.com"),
+        (OLD_GATEWAY_REPAIRED.replace("mcp.example.com", "example.com"), "example.com"),
+        (OLD_GATEWAY_REPAIRED, "brain.other.example"),
+        (None, "example.com"),
+    ],
+    ids=["full-name-in-the-old-file", "address-without-mcp", "new-address", "no-gateway-yet"],
+)
+def test_domain_that_is_already_the_address_is_not_changed(
+    server: Server, gateway: str | None, domain: str
+) -> None:
+    if gateway is not None:
+        server.gateway.parent.mkdir(parents=True)
+        server.gateway.write_text(gateway, encoding="utf-8")
+    (server.repo / ".env").write_text(
+        f"DOMAIN={domain}\nACME_EMAIL=you@example.com\n", encoding="utf-8"
+    )
+
+    assert f"USED DOMAIN={domain} DB=" in server.run_install(server.repo)
+
+
+def test_address_changed_after_the_upgrade_is_respected(server: Server) -> None:
+    """In the current format "example.com" means exactly that."""
+    _caddy_step(server.caddy, "mcp.example.com", "you@example.com")
+    server.env_file.write_text(OLD_SETTINGS, encoding="utf-8")
+
+    assert "USED DOMAIN=example.com DB=" in server.run_install()
+
+
+@pytest.mark.skipif(shutil.which("rsync") is None, reason="rsync not installed")
+@pytest.mark.parametrize("user", ["root", "ubuntu"])
+def test_install_from_the_computer_to_a_server_without_rsync(tmp_path: Path, user: str) -> None:
+    """A minimal Ubuntu has none. ssh runs the command here, with its own PATH."""
+    repo, remote, bin_dir = tmp_path / "repo", tmp_path / "staging", tmp_path / "remote-bin"
+    (repo / "scripts").mkdir(parents=True)
+    shutil.copy(REPO_ROOT / "scripts" / "install-vps.sh", repo / "scripts")
+    (repo / "scripts" / "install.sh").write_text("echo INSTALLED\n", encoding="utf-8")
+    bin_dir.mkdir()
+    for tool in ("bash", "mkdir", "chmod", "ln", "env", "cat"):
+        (bin_dir / tool).symlink_to(shutil.which(tool) or tool)
+    for name, body in {
+        # sudo -n CMD, sudo -E CMD
+        "sudo": 'while [ "${1#-}" != "$1" ]; do shift; done\nexec "$@"',
+        "true": "exit 0",
+        "apt-get": (
+            f'echo "$*" >> "{tmp_path}/apt"\ncase "$*" in *install*rsync*) '
+            f'ln -s "{shutil.which("rsync")}" "{bin_dir}/rsync" ;; esac'
+        ),
+    }.items():
+        (bin_dir / name).write_text(f"#!/bin/bash\n{body}\n", encoding="utf-8")
+        (bin_dir / name).chmod(0o755)
+    local = tmp_path / "local-bin"
+    local.mkdir()
+    (local / "ssh").write_text(
+        "#!/bin/bash\n"
+        'while :; do case "$1" in -[oli]) shift 2 ;; -*) shift ;; *) break ;; esac; done\n'
+        f'shift; command="$*"; export PATH="{bin_dir}"\n'
+        f'exec bash -c "${{command//\\/tmp\\/gbrain-install/{remote}}}"\n',
+        encoding="utf-8",
+    )
+    (local / "ssh").chmod(0o755)
+
+    for _ in range(2):
+        done = subprocess.run(
+            ["bash", str(repo / "scripts" / "install-vps.sh"), f"{user}@server.example"],
+            env={"PATH": f"{local}:{os.environ['PATH']}", "HOME": str(tmp_path)},
+            stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=60,
+        )
+        assert done.returncode == 0, done.stderr
+        assert "INSTALLED" in done.stdout
+
+    assert (remote / "scripts" / "install.sh").is_file()
+    apt = (tmp_path / "apt").read_text(encoding="utf-8").splitlines()
+    assert len([line for line in apt if "install" in line]) == 1, "installed twice"
+
+
+def test_missing_rsync_on_the_computer_is_explained(tmp_path: Path) -> None:
+    for tool in ("bash", "dirname", "date"):
+        (tmp_path / tool).symlink_to(shutil.which(tool) or tool)
+
+    done = subprocess.run(
+        ["bash", str(REPO_ROOT / "scripts" / "install-vps.sh"), "root@server.example"],
+        env={"PATH": str(tmp_path)}, capture_output=True, encoding="utf-8", timeout=30,
+    )
+
+    assert done.returncode != 0
+    assert "rsync" in done.stderr and "sudo apt install rsync" in done.stderr

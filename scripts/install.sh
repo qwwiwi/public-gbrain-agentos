@@ -67,8 +67,19 @@ code_version() {
   if [ -r "$1/VERSION" ]; then head -n 1 "$1/VERSION"; fi
 }
 
+# The public address in a gateway file made before 0.2.0; nothing for a newer
+# one. That version wrote "mcp." in front of DOMAIN itself, and in braces
+# ("mcp.{example.com}"), which could not work until somebody took them out.
+old_gateway_address() {
+  [ -f "$1" ] || return 0
+  if grep -q '^# DOMAIN is the full host name' "$1"; then return 0; fi
+  sed -n 's/^\([^[:space:]#(]\{1,\}\)[[:space:]]*{$/\1/p' "$1" | head -n 1 \
+    | sed -e 's|^https://||' -e 's/^mcp\.{\(mcp\..*\)}$/\1/' -e 's/[{}]//g'
+}
+
 # save_env FILE OWNER KEY=VALUE...: add the missing keys to a private copy next
-# to FILE, then rename it over FILE: nobody ever sees half a file.
+# to FILE, then rename it over FILE: nobody ever sees half a file. KEY:=VALUE
+# replaces the saved value.
 save_env() (
   target="$(realpath -m "$1")" owner="$2"
   shift 2
@@ -76,6 +87,11 @@ save_env() (
   trap 'rm -f "$staged"' EXIT
   [ ! -f "$target" ] || cat "$target" > "$staged"
   for pair in "$@"; do
+    key="${pair%%=*}"
+    if [ "$key" != "${key%:}" ]; then
+      key="${key%:}" pair="${key%:}=${pair#*=}"
+      sed -i "/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}$key=/d" "$staged"
+    fi
     add_missing "$staged" "${pair%%=*}" "${pair#*=}"
   done
   chown "$owner":"$owner" "$staged"
@@ -149,6 +165,23 @@ keep_saved saved_env "$ETC_DIR/secrets.env" \
 : "${VAULT_ROOT:=$INSTALL_DIR/vault}"
 : "${DOMAIN:=}"
 : "${ACME_EMAIL:=}"
+
+# Before 0.2.0 DOMAIN was "example.com" for the address mcp.example.com. Agents
+# have that address saved, so it is kept. The file on this server tells which
+# address is in use; that version did not save DOMAIN here.
+OLD_GATEWAY=/etc/caddy/Caddyfile.d/gbrain.caddy
+DOMAIN_CHANGED=""
+old_address="$(old_gateway_address "$OLD_GATEWAY")"
+if [ -n "$DOMAIN" ] && [ "$old_address" = "mcp.$DOMAIN" ]; then
+  log "DOMAIN=$DOMAIN is the old way to write it. Saved as $old_address: your agents keep their address"
+  DOMAIN="$old_address" DOMAIN_CHANGED=yes
+elif [ -z "$DOMAIN" ] && [ -n "$old_address" ] && grep -q '@memory path /memory/' "$OLD_GATEWAY"; then
+  old_email="$(sed -n 's/^[[:space:]]*tls[[:space:]]\{1,\}{\{0,1\}\([^[:space:]{}]*@[^[:space:]{}]*\)}\{0,1\}$/\1/p' "$OLD_GATEWAY" | head -n 1)"
+  if [ -n "${ACME_EMAIL:-$old_email}" ]; then
+    DOMAIN="$old_address" ACME_EMAIL="${ACME_EMAIL:-$old_email}"
+    log "DOMAIN=$DOMAIN and ACME_EMAIL are taken from $OLD_GATEWAY"
+  fi
+fi
 
 # Not named VERSION: /etc/os-release sets that one to the Ubuntu version.
 new_version="$(code_version "$REPO_ROOT")"
@@ -394,7 +427,7 @@ save_env "$INSTALL_ENV" "$SERVICE_USER" \
   "PG_HOST=$PG_HOST" "PG_PORT=$PG_PORT" "PG_DATABASE=$PG_DATABASE" \
   "PG_USER=$PG_USER" "PG_PASSWORD=$PG_PASSWORD" "VAULT_ROOT=$VAULT_ROOT" \
   "MCP_MEMORY_PORT=$MCP_MEMORY_PORT" "MCP_RECALL_PORT=$MCP_RECALL_PORT" \
-  "MCP_SWARM_PORT=$MCP_SWARM_PORT" "DOMAIN=$DOMAIN" "ACME_EMAIL=$ACME_EMAIL"
+  "MCP_SWARM_PORT=$MCP_SWARM_PORT" "DOMAIN${DOMAIN_CHANGED:+:}=$DOMAIN" "ACME_EMAIL=$ACME_EMAIL"
 
 # ---------------------------------------------------------------------------
 # 9. Run migrations
