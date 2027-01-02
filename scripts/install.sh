@@ -19,6 +19,19 @@ log()  { printf '[install %s] %s\n' "$(date -u +%H:%M:%SZ)" "$*"; }
 die()  { printf '[install ERROR] %s\n' "$*" >&2; exit 1; }
 note() { printf '\n=== %s ===\n' "$*"; }
 
+# A new server installs its own updates in the first minutes and holds apt's
+# locks. Every apt-get below waits for the package lock. That option does not
+# cover the package-list lock of "update", so update is tried again.
+apt-get() {
+  local try=1
+  until command apt-get -o DPkg::Lock::Timeout=600 "$@"; do
+    [ "$1" = update ] && [ "$try" -lt 30 ] || return 1
+    log "apt-get update failed, the server may still be updating itself. Trying again in 10 s ($try of 29)"
+    try=$((try + 1))
+    sleep 10
+  done
+}
+
 # The saved files are read, never executed: their owner is the service user and
 # this script runs as root.
 
@@ -199,6 +212,7 @@ note "3. apt packages"
 
 export DEBIAN_FRONTEND=noninteractive
 
+log "a new server first installs its own updates: while apt is busy, the installer waits (this can take 10 minutes or more)"
 apt-get update -y
 
 # python3.11 from deadsnakes on 22.04

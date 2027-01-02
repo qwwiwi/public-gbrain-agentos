@@ -12,6 +12,7 @@ The first numbered release. Installs made before it have no `/opt/gbrain/VERSION
 
 - The file `VERSION` holds the version number. The installer shows the version it installs and the one it found, and `cat /opt/gbrain/VERSION` shows it on the server.
 - [docs/upgrading.md](docs/upgrading.md): how to upgrade, also from an install without a version. [docs/RELEASING.md](docs/RELEASING.md): how a release is made. A release badge in the README.
+- The installer waits while a new server is still installing its own updates, instead of failing with "Unable to acquire the dpkg frontend lock".
 
 - `scripts/backup.sh` copies the database, the notes, the settings and the keys of a server of any version, checks the copy and puts a `restore.sh` into it. `restore.sh` unpacks and checks everything first, then swaps the database and the files together: when something fails, both are put back as they were. The replaced database and files are kept. It also works on a new server that has no such database yet. If it is cut off in the middle (a power failure), run it again: it puts everything back first.
 

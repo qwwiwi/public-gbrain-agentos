@@ -232,6 +232,43 @@ def test_rsync_comes_with_the_other_packages(tmp_path: Path) -> None:
     assert "rsync" in out.split()
 
 
+@pytest.mark.parametrize("busy", [2, 1000], ids=["freed", "never-freed"])
+def test_apt_waits_while_a_new_server_updates_itself(tmp_path: Path, busy: int) -> None:
+    """Every apt-get waits for the package lock; update, which cannot, is retried."""
+    step = _section("3. apt packages", "4. user + directories")
+    step = step.replace("/etc/apt", str(tmp_path)).replace("/usr/share/keyrings", str(tmp_path))
+    (tmp_path / "sources.list.d").mkdir()
+    # A program, not a shell function: the installer's own wrapper must reach it.
+    apt, calls = tmp_path / "apt-get", tmp_path / "calls"
+    apt.write_text(
+        f'#!/bin/bash\necho "$*" >> "{calls}"\n'
+        # The first $busy updates find the package list locked.
+        f'case " $* " in *" update "*) [ "$(grep -c update "{calls}")" -gt {busy} ] || exit 100 ;; esac\n',
+        encoding="utf-8",
+    )
+    apt.chmod(0o755)
+
+    done = subprocess.run(
+        ["bash", "-c",
+         "set -euo pipefail\n" + HELPERS + "note() { :; }\nVERSION_ID=24.04 VERSION_CODENAME=noble\n"
+         "sleep() { :; }; add-apt-repository() { :; }\n"
+         "curl() { :; }; gpg() { :; }; install() { :; }\n" + step],
+        env={"PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=60,
+    )
+
+    seen = calls.read_text(encoding="utf-8").splitlines()
+    assert all(line.startswith("-o DPkg::Lock::Timeout=600 ") for line in seen), seen
+    assert "installer waits" in done.stdout
+    if busy == 2:
+        assert done.returncode == 0, done.stderr
+        assert [line.split()[2] for line in seen[:3]] == ["update"] * 3
+        assert "postgresql-16" in seen[-1].split()
+    else:
+        assert done.returncode != 0
+        assert len(seen) == 30 and all(" update " in line for line in seen), "no end to retries"
+
+
 def test_saved_env_file_is_read_not_executed(server: Server) -> None:
     """The service user owns it, and the installer runs as root."""
     marker = server.install.parent / "ran"
