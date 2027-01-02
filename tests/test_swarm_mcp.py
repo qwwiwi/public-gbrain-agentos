@@ -14,7 +14,9 @@ from __future__ import annotations
 import asyncio
 import datetime
 import importlib
+import json
 
+import httpx
 import pytest
 
 from services.swarm_mcp.outbox import (
@@ -169,6 +171,94 @@ def test_payload_that_cannot_be_rendered_fails_alone() -> None:
     )
     assert status == "failed"
     assert "cannot be rendered" in error
+
+
+PASTED = "Bearer abc123def456"  # made up
+
+
+def test_prompt_hides_a_credential_pasted_into_the_text() -> None:
+    for payload in (
+        {"body": f"call it with Authorization: {PASTED} please"},
+        {"title": f"{PASTED} does not work"},
+        {"context": [{"log": f"> {PASTED}"}]},
+        {"_escalation_reason": f"rejected: {PASTED}"},
+        {"title": "x" * 190 + f" {PASTED}"},
+    ):
+        prompt = _format_virtual_prompt("alice", "bob", "t::1", payload)
+        assert "abc123" not in prompt, payload
+        assert "looks like a credential" in prompt
+
+
+def _deliver_all(
+    gateways: dict[str, str], answer: httpx.Response | Exception
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """Deliver one row to each gateway with the real HTTP client, no network."""
+    asked: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        asked.append(str(request.url))
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    async def deliver() -> list[tuple[str, str]]:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            return [
+                await _deliver_one(client, gateways, {
+                    "task_id": f"t::{agent}", "from_agent": "alice", "to_agent": agent,
+                    "payload_json": json.dumps({"body": "hi"}),
+                })
+                for agent in gateways
+            ]
+
+    return asyncio.run(deliver()), asked
+
+
+@pytest.mark.parametrize(
+    "address", ["http://127.0.0.1:80x9/hook", "http://[::1/hook", "gateway.example", "ftp://x/"],
+    ids=["port", "bracket", "no-scheme", "other-scheme"],
+)
+def test_wrong_gateway_address_does_not_stop_the_other_deliveries(address: str) -> None:
+    # An exception here would roll the batch back: what was sent is sent again.
+    gateways = {"first": "http://one.example/", "broken": address, "last": "http://two.example/"}
+
+    results, asked = _deliver_all(gateways, httpx.Response(200))
+
+    assert [status for status, _ in results] == ["acked", "retry", "acked"]
+    assert asked == ["http://one.example/", "http://two.example/"]
+    assert "broken" in results[1][1] and "AGENT_GATEWAYS" in results[1][1]
+
+
+@pytest.mark.parametrize("code", [400, 401, 404, 500, 502])
+def test_answer_of_the_gateway_does_not_reach_the_log(code: int) -> None:
+    results, _ = _deliver_all(
+        {"bob": "http://one.example/"}, httpx.Response(code, text=f"bad request: {PASTED} private")
+    )
+
+    assert results == [("failed" if code < 500 else "retry", f"http_{code}")]
+
+
+def test_connection_error_is_explained_without_the_credential() -> None:
+    results, _ = _deliver_all(
+        {"bob": "http://one.example/"}, httpx.ConnectError(f"refused, sent {PASTED}")
+    )
+
+    assert results[0][0] == "retry"
+    assert "ConnectError: refused, sent" in results[0][1] and "abc123" not in results[0][1]
+
+
+def test_credential_that_cannot_be_a_header_is_not_logged(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A line break pasted into the settings: the HTTP library quotes the value."""
+    from services.swarm_mcp import worker
+
+    for token in ("plainwords\nsecondline", "ключ"):
+        monkeypatch.setattr(worker, "GATEWAY_TOKEN", token)
+        results, _ = _deliver_all(
+            {"bob": "http://one.example/"},
+            httpx.LocalProtocolError(f"Illegal header value {token.encode()!r}"),
+        )
+        assert results[0][0] == "retry"
+        assert "plainwords" not in results[0][1] and "secondline" not in results[0][1]
 
 
 def test_too_long_task_id_is_refused_before_it_is_stored() -> None:

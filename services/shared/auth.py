@@ -206,6 +206,8 @@ def restrict_read_scopes(
 # ---------------------------------------------------------------------------
 
 SWARM_SCOPE = "swarm"
+# In the read scopes: see the messages of all agents, not only one's own.
+SWARM_ALL_SCOPE = "swarm-all"
 TASKS_SCOPE = "10-tasks"
 
 # Write scopes that change notes or the task board. Working agents' tokens have
@@ -232,6 +234,15 @@ def require_swarm_change(agent_ctx: AgentContext) -> None:
         f"Agent '{agent_ctx.agent}' may not change deliveries: add the "
         f"'{SWARM_SCOPE}' write scope to its token (docs/security.md)"
     )
+
+
+def may_read_whole_queue(agent_ctx: AgentContext) -> bool:
+    """Whether the token may see messages between other agents.
+
+    That is the operator's right: it is given by name or comes with the ``*``
+    write scope of the admin token. A ``*`` read scope is about notes.
+    """
+    return SWARM_ALL_SCOPE in agent_ctx.read_scopes or "*" in agent_ctx.write_scopes
 
 
 def require_task_read(agent_ctx: AgentContext) -> None:

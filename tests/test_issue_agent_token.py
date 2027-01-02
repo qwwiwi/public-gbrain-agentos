@@ -132,7 +132,7 @@ def test_recall_only_token(monkeypatch: pytest.MonkeyPatch) -> None:
     assert issued == [([], ["*"])]
 
 
-@pytest.mark.parametrize("scopes", ["*", "10-tasks", "slots", "swarm", "90-inbox"])
+@pytest.mark.parametrize("scopes", ["*", "10-tasks", "slots", "swarm", "swarm-all", "90-inbox"])
 def test_every_kind_of_scope_is_accepted(
     monkeypatch: pytest.MonkeyPatch, scopes: str
 ) -> None:

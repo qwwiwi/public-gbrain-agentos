@@ -41,10 +41,13 @@ async def enqueue(
     task_id: str | None = None,
     max_attempts: int = 5,
 ) -> str:
-    """Insert a pending delivery row. Returns task_id (idempotent on conflict).
+    """Insert a pending delivery row. Returns task_id.
+
+    Sending the same message with the same task_id again changes nothing.
 
     Raises:
-        ValueError: If the caller's task_id is longer than MAX_TASK_ID_LENGTH.
+        ValueError: If the caller's task_id is longer than MAX_TASK_ID_LENGTH, or
+            belongs to a message with another sender, recipient or payload.
     """
     if task_id is None:
         task_id = make_task_id(from_agent, to_agent)
@@ -58,6 +61,9 @@ async def enqueue(
         VALUES ($1, $2, $3, $4::jsonb, $5, now())
         ON CONFLICT (task_id) DO UPDATE
           SET updated_at = now()
+          WHERE delivery_outbox.from_agent = EXCLUDED.from_agent
+            AND delivery_outbox.to_agent = EXCLUDED.to_agent
+            AND delivery_outbox.payload = EXCLUDED.payload
         RETURNING task_id, status, attempts
         """,
         task_id,
@@ -66,6 +72,11 @@ async def enqueue(
         _json_dumps(payload),
         max_attempts,
     )
+    if row is None:
+        raise ValueError(
+            f"task_id '{task_id}' is already used by a message with another sender, recipient "
+            "or payload; this message was not sent. Use a new task_id or leave it out"
+        )
     logger.info(
         "outbox.enqueue task_id=%s to=%s status=%s attempts=%d",
         row["task_id"],
@@ -186,10 +197,16 @@ async def bootstrap_recovery(pool: asyncpg.Pool) -> int:
     return n
 
 
-async def get_stats(pool: asyncpg.Pool) -> dict[str, int]:
+# The reading functions below take ``agent``: only what it sent or received is
+# returned then. Without it they return the messages of everybody.
+_OWN = "($1::text IS NULL OR $1 IN (from_agent, to_agent))"
+
+
+async def get_stats(pool: asyncpg.Pool, agent: str | None = None) -> dict[str, int]:
     """Return counts per status for observability."""
     rows = await pool.fetch(
-        "SELECT status, count(*)::int AS c FROM delivery_outbox GROUP BY status"
+        f"SELECT status, count(*)::int AS c FROM delivery_outbox WHERE {_OWN} GROUP BY status",
+        agent,
     )
     return {row["status"]: row["c"] for row in rows}
 
@@ -198,36 +215,25 @@ async def list_recent(
     pool: asyncpg.Pool,
     limit: int = 50,
     status_filter: str | None = None,
+    agent: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Return most recent deliveries across all agents (for Kanban dashboard).
+    """Return most recent deliveries (for Kanban dashboard).
 
     Read-only — does not mutate any rows. Sorted by created_at DESC.
     status_filter: None → all statuses; 'pending' / 'acked' / 'failed' to scope.
     """
     import json as _json
-    if status_filter:
-        rows = await pool.fetch(
-            """
-            SELECT task_id, from_agent, to_agent, status, attempts, max_attempts,
-                   payload::text AS payload_json, created_at, updated_at
-            FROM delivery_outbox
-            WHERE status = $1
-            ORDER BY created_at DESC
-            LIMIT $2
-            """,
-            status_filter, limit,
-        )
-    else:
-        rows = await pool.fetch(
-            """
-            SELECT task_id, from_agent, to_agent, status, attempts, max_attempts,
-                   payload::text AS payload_json, created_at, updated_at
-            FROM delivery_outbox
-            ORDER BY created_at DESC
-            LIMIT $1
-            """,
-            limit,
-        )
+    rows = await pool.fetch(
+        f"""
+        SELECT task_id, from_agent, to_agent, status, attempts, max_attempts,
+               payload::text AS payload_json, created_at, updated_at
+        FROM delivery_outbox
+        WHERE {_OWN} AND ($2::text IS NULL OR status = $2)
+        ORDER BY created_at DESC
+        LIMIT $3
+        """,
+        agent, status_filter or None, limit,
+    )
     return [
         {
             "task_id": r["task_id"],
@@ -274,17 +280,19 @@ async def list_pending_for(pool: asyncpg.Pool, to_agent: str, limit: int = 20) -
     ]
 
 
-async def get_row(pool: asyncpg.Pool, task_id: str) -> dict[str, Any] | None:
+async def get_row(
+    pool: asyncpg.Pool, task_id: str, agent: str | None = None
+) -> dict[str, Any] | None:
     """Fetch a single delivery row by task_id."""
     row = await pool.fetchrow(
-        """
+        f"""
         SELECT task_id, from_agent, to_agent, status, attempts, max_attempts,
                payload::text AS payload_json, created_at, updated_at,
                next_retry_at
         FROM delivery_outbox
-        WHERE task_id = $1
+        WHERE {_OWN} AND task_id = $2
         """,
-        task_id,
+        agent, task_id,
     )
     if row is None:
         return None

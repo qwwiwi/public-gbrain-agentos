@@ -88,18 +88,18 @@ The list above is the full `GBRAIN_TOOLS=all` set; the default shows five of the
 
 | Tool | Behaviour |
 |---|---|
-| `notify(to_agent, payload, task_id?, max_attempts=5)` | Put a message for one agent into the `delivery_outbox` table. An own `task_id` may have up to 128 characters |
+| `notify(to_agent, payload, task_id?, max_attempts=5)` | Put a message for one agent into the `delivery_outbox` table. An own `task_id` may have up to 128 characters; the same message with the same id is stored once, a different message with a used id is refused |
 | `ack(task_id)` | Close a delivery addressed to the caller; `acked: false` if it is someone else's or already closed |
 | `escalate(to_agent, payload, reason)` | `notify` marked as high priority, with 10 attempts |
 | `broadcast(agents, payload)` | `notify` to several agents |
 | `list_my_pending(limit=20)` | The caller's undelivered messages |
-| `list_recent_deliveries(limit=50, status_filter?)` | Recent deliveries of **all** agents, message text included |
-| `get_delivery(task_id)` | One delivery by id |
-| `stats()` | Number of deliveries per status |
+| `list_recent_deliveries(limit=50, status_filter?)` | Recent deliveries the caller sent or received, message text included; of **all** agents with the `swarm-all` right |
+| `get_delivery(task_id)` | One delivery by id, with the same limit |
+| `stats()` | Number of deliveries per status, with the same limit |
 
 The default `core` set shows `notify` and `ack`; the rest needs `GBRAIN_TOOLS=all`.
 
-Delivery is at-least-once. A separate worker posts each message to the address of the recipient from `AGENT_GATEWAYS`; an HTTP 2xx answer closes the delivery, a failed request is repeated after 10, 20, 40 and 80 seconds, a 4xx answer other than 429 fails it at once. The same message may arrive twice: the recipient should compare the `task_id`. The worker builds the text the agent sees; it leaves out fields that start with `_` and hides values under names like `token`, `api_key` or `password`.
+Delivery is at-least-once. A separate worker posts each message to the address of the recipient from `AGENT_GATEWAYS`; an HTTP 2xx answer closes the delivery, a failed request is repeated after 10, 20, 40 and 80 seconds, a 4xx answer other than 429 fails it at once. The same message may arrive twice: the recipient should compare the `task_id`. The worker builds the text the agent sees; it leaves out fields that start with `_` and hides what looks like a key or a password, in fields and inside the text (`services/shared/redact.py`).
 
 ---
 
@@ -132,6 +132,7 @@ Plain markdown on a filesystem, mounted at `${VAULT_ROOT}` (default `/opt/gbrain
 |---|---|
 | `10-tasks` | The task board (`task_mcp`): changing tasks with write, reading them with read. The folder `60-tasks` does **not** give this right |
 | `swarm` | Sending and acknowledging messages, for a token that writes to no folder |
+| `swarm-all` | With read: the messages of all agents, not only one's own |
 | `slots` | The `slot_*` tools |
 
 **File naming:** the tools write `YYYY-MM-DD-<slug>.md`; external notes go into a subfolder per source, a daily log is `YYYY-MM-DD.md`, a handoff `<from>-to-<to>-YYYY-MM-DD.md`.
@@ -409,7 +410,7 @@ Three hooks live in each workspace's `hooks/` and are registered in `settings.js
 | Hook | Trigger | What it does |
 |---|---|---|
 | `session-start-hook.sh` | Claude Code session opens | Logs the start. If `agent.env` was loaded, runs `gbrain-recall-on-start.sh`: it searches the brain with the last lines of `handoff.md` (or `recent.md`) and puts the findings at the top of `core/hot/recent.md`. |
-| `stop-hook.sh` | The agent finished an answer (Stop event) | Appends the first 200 characters of the answer to `core/hot/recent.md` and the full event to `logs/verbose-YYYY-MM-DD.jsonl`. This is **the** capture step — without it, no memory ever rotates. |
+| `stop-hook.sh` | The agent finished an answer (Stop event) | Appends the first 200 characters of the answer to `core/hot/recent.md`, with keys and passwords hidden. This is **the** capture step — without it, no memory ever rotates. |
 | `precompact-hook.sh` | Claude Code is about to compact the context | Copies `recent.md` to `core/hot/pre-compact/` and keeps the last 10 copies. |
 
 No hook writes to the shared brain: a decision gets there only when the agent calls `create_decision_note`.

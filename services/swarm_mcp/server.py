@@ -17,6 +17,7 @@ from services.shared.auth import (
     AgentContext,
     AuthValue,
     authenticate_captured,
+    may_read_whole_queue,
     require_swarm_change,
     resolve_request_identity,
 )
@@ -122,6 +123,12 @@ async def _resolve_caller(ctx: Any, pool: asyncpg.Pool) -> str:
     return (await _resolve_context(ctx, pool)).agent
 
 
+async def _resolve_queue_view(ctx: Any, pool: asyncpg.Pool) -> str | None:
+    """Whose messages the caller may see: its own name, or None for all."""
+    agent_ctx = await _resolve_context(ctx, pool)
+    return None if may_read_whole_queue(agent_ctx) else agent_ctx.agent
+
+
 async def _resolve_changer(ctx: Any, pool: asyncpg.Pool) -> str:
     """The authenticated caller, if the token may change deliveries."""
     agent_ctx = await _resolve_context(ctx, pool)
@@ -139,7 +146,8 @@ async def notify(
 ) -> dict[str, Any]:
     """Enqueue a delivery to a single agent.
 
-    Returns: {task_id, status}. Idempotent on task_id (re-enqueue is no-op).
+    Returns: {task_id, status}. Sending the same message with the same task_id
+    again changes nothing; a task_id of a different message is refused.
     """
     pool = await _get_pool()
     from_agent = await _resolve_changer(ctx, pool)
@@ -201,18 +209,23 @@ async def escalate(
 
 @_gated_tool("stats", annotations={"readOnlyHint": True})
 async def stats(ctx: Any = None) -> dict[str, Any]:
-    """Return delivery_outbox counts per status."""
+    """Return the number of deliveries per status.
+
+    Counts what you sent or received; with the 'swarm-all' right, everything.
+    """
     pool = await _get_pool()
-    await _resolve_caller(ctx, pool)
-    return await outbox.get_stats(pool)
+    return await outbox.get_stats(pool, agent=await _resolve_queue_view(ctx, pool))
 
 
 @_gated_tool("get_delivery", annotations={"readOnlyHint": True})
 async def get_delivery(task_id: str, ctx: Any = None) -> dict[str, Any] | None:
-    """Inspect a single delivery by task_id."""
+    """Inspect a single delivery by task_id.
+
+    Null when there is none, or when it is between other agents and your token
+    has no 'swarm-all' right.
+    """
     pool = await _get_pool()
-    await _resolve_caller(ctx, pool)
-    return await outbox.get_row(pool, task_id)
+    return await outbox.get_row(pool, task_id, agent=await _resolve_queue_view(ctx, pool))
 
 
 @_gated_tool("list_recent_deliveries", annotations={"readOnlyHint": True})
@@ -221,14 +234,15 @@ async def list_recent_deliveries(
     status_filter: str | None = None,
     ctx: Any = None,
 ) -> list[dict[str, Any]]:
-    """Return most recent deliveries across all agents (Kanban dashboard).
+    """Return the most recent deliveries you sent or received.
 
-    Read-only. Sorted by created_at DESC.
+    With the 'swarm-all' right: of all agents (Kanban dashboard). Read-only. Sorted by created_at DESC.
     status_filter: None → all; 'pending' | 'acked' | 'failed' to scope.
     """
     pool = await _get_pool()
-    await _resolve_caller(ctx, pool)
-    return await outbox.list_recent(pool, limit, status_filter)
+    return await outbox.list_recent(
+        pool, limit, status_filter, agent=await _resolve_queue_view(ctx, pool)
+    )
 
 
 @_gated_tool("list_my_pending", annotations={"readOnlyHint": True})

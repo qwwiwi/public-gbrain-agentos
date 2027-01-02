@@ -52,16 +52,17 @@ If you leave `--read-scopes` out, the agent reads the same folders it writes. If
 
 - search and read all notes; it cannot create or change any;
 - it cannot send, acknowledge or escalate messages between agents, and cannot read tasks, task history or agent statuses, unless you give it that right by name (below);
-- with `GBRAIN_TOOLS=all` it can still read the message queue of all agents (`stats`, `get_delivery`, `list_recent_deliveries`, `list_my_pending`), message bodies included, and list its own slots (changing them needs `slots`). Leave `GBRAIN_TOOLS` at its default `core` if a token must not see other agents' messages.
+- with `GBRAIN_TOOLS=all` it can also look at the messages it sent or received itself (`stats`, `get_delivery`, `list_recent_deliveries`, `list_my_pending`) and list its own slots (changing them needs `slots`). Messages between other agents stay hidden unless it has the right `swarm-all` (below).
 
 ### Messages between agents and the task board
 
 | Right | Tools | Who has it |
 |---|---|---|
 | Change deliveries | `notify`, `ack`, `broadcast`, `escalate` | `swarm` in the write scopes, or a working agent |
+| See the messages of **all** agents | `stats`, `get_delivery`, `list_recent_deliveries` | `swarm-all` in the read scopes, or `*` in the write scopes (the admin token) |
 | Read the task board | `task_get`, `task_list`, `task_history`, `agent_status`, `agent_list` | `10-tasks` in the read scopes, or a working agent |
 
-A **working agent** is one whose write scopes hold a vault folder, `10-tasks` or `*`. So tokens issued before this rule to agents that write keep working unchanged. A `*` in the **read** scopes is about notes and grants neither right. Changing tasks still needs `10-tasks` in the write scopes ([task-mcp-integration.md](task-mcp-integration.md)).
+A **working agent** is one whose write scopes hold a vault folder, `10-tasks` or `*`. So tokens issued before this rule to agents that write keep working unchanged. A `*` in the **read** scopes is about notes and grants none of these rights. Changing tasks still needs `10-tasks` in the write scopes ([task-mcp-integration.md](task-mcp-integration.md)).
 
 To give a recall-only agent one of these rights without replacing its token, run on the server (leave out the line you do not need):
 
@@ -75,6 +76,14 @@ The change applies from the next request. For a new token, name the rights when 
 An agent that only receives messages still gets them without any right: the worker marks a delivery as done when the receiver accepts it. It needs `swarm` to call `ack` itself, or to work through `list_my_pending`.
 
 `ack` closes only a delivery addressed to the caller. For someone else's it changes nothing and answers `acked: false`, whatever rights the token has.
+
+`swarm-all` is for you, the owner: a dashboard of the whole queue, for example. Without it the three tools in that row work for every agent, but show only what the agent itself sent or received. To give it to an existing token:
+
+```bash
+sudo -u gbrain psql -d gbrain -c "UPDATE agent_tokens SET can_read_scopes = array_append(can_read_scopes, 'swarm-all') WHERE agent='<name>' AND NOT ('swarm-all' = ANY(can_read_scopes));"
+```
+
+**Keys inside messages.** When the worker turns a message into text for the recipient, it hides what looks like a key or a password (`[hidden: looks like a credential]`), in fields and inside the text. This is a safety net, not a way to send keys: a password made of ordinary words is not recognised, and the original message stays in the database as it was sent.
 
 A folder name is not enough for the task board: `60-tasks` is a folder for notes, `10-tasks` is the right to the board.
 

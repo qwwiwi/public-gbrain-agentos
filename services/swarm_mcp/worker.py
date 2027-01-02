@@ -39,6 +39,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from services.shared.config import Config
 from services.shared.db import close_pool, get_pool
 from services.shared.hmac_sign import sign_request
+from services.shared.redact import redact
 
 from . import outbox
 
@@ -176,50 +177,15 @@ _PROMPT_MAX = 3800
 # The header is never truncated, so what the sender puts there is bounded.
 _TITLE_MAX = 200
 _URGENCY_MAX = 40
-# Deeper levels are cut: nobody reads them, and they exhaust the call stack.
-_MAX_DEPTH = 20
-
-# The prompt may end up in a chat: values under these names are not shown.
-# Compared with the end of the key in lower case without punctuation.
-_CREDENTIAL_KEY_ENDINGS = (
-    "token", "apikey", "secret", "secrets", "password", "passwords", "passwd",
-    "authorization", "cookie", "cookies", "privatekey", "accesskey",
-    "credential", "credentials", "bearer",
-)
-_HIDDEN_CREDENTIAL = "[hidden: looks like a credential]"
-
-
-def _is_credential(key: object, value: object) -> bool:
-    """Whether the field looks like a key or password sent by mistake."""
-    name = "".join(ch for ch in str(key).lower() if ch.isalnum())
-    if name == "auth" or name.endswith(_CREDENTIAL_KEY_ENDINGS):
-        return True
-    # "max_tokens": 4096 is a count, "tokens": "..." is not.
-    return name.endswith("tokens") and isinstance(value, (str, list, dict))
-
-
-def _for_display(value: object, depth: int = 0) -> object:
-    """Copy a payload value without what the prompt must not show.
-
-    Drops ``_``-prefixed dict keys (internal routing metadata), hides values
-    that look like credentials and cuts levels deeper than ``_MAX_DEPTH``.
-    """
-    if not isinstance(value, (dict, list)):
-        return value
-    if depth >= _MAX_DEPTH:
-        return "…"
-    if isinstance(value, dict):
-        return {
-            k: _HIDDEN_CREDENTIAL if _is_credential(k, v) else _for_display(v, depth + 1)
-            for k, v in value.items()
-            if not str(k).startswith("_")
-        }
-    return [_for_display(v, depth + 1) for v in value]
 
 
 def _display_text(value: object) -> str:
-    """Render one payload value as text; empty values give an empty string."""
-    value = _for_display(value)
+    """Render one payload value as text; empty values give an empty string.
+
+    The prompt may end up in a chat: credentials are hidden, in fields and
+    inside the text, and ``_``-prefixed keys (internal routing) are left out.
+    """
+    value = redact(value, internal=False)
     if value is None or value == "" or (isinstance(value, (list, dict)) and not value):
         return ""
     if isinstance(value, str):
@@ -240,11 +206,12 @@ def _render_payload_content(payload: dict) -> str:
     ``default=str`` so an odd payload does not raise.
     """
     parts: list[str] = []
-    for k, v in payload.items():
-        key = str(k)
-        if key in _PROMPT_HIDDEN_KEYS or key.startswith("_"):
-            continue
-        rendered = _HIDDEN_CREDENTIAL if _is_credential(key, v) else _display_text(v)
+    shown = redact(
+        {k: v for k, v in payload.items() if str(k) not in _PROMPT_HIDDEN_KEYS}, internal=False
+    )
+    assert isinstance(shown, dict)
+    for key, value in shown.items():
+        rendered = _display_text(value)
         if rendered:
             parts.append(f"{key}: {rendered}")
     return "\n".join(parts)
@@ -395,13 +362,42 @@ def _load_gateways() -> dict[str, str]:
         return {}
 
 
+def _address_problem(url: str) -> str | None:
+    """Why ``url`` cannot be a gateway address; None if it can.
+
+    The address itself is not repeated: it may hold a password.
+    """
+    try:
+        parsed = httpx.URL(url)
+    except (httpx.InvalidURL, ValueError) as exc:
+        return type(exc).__name__
+    if parsed.scheme not in ("http", "https") or not parsed.host:
+        return "it must start with http:// or https:// and name a host"
+    return None
+
+
+def _error_text(exc: Exception) -> str:
+    """Describe a failed request for the log, without credentials.
+
+    Only messages about the connection are quoted. Others (a token that cannot
+    be a header, for example) may repeat what was being sent.
+    """
+    text = type(exc).__name__
+    if isinstance(exc, httpx.NetworkError) and str(exc):
+        text += f": {redact(str(exc))}"
+    return text
+
+
 async def _deliver_one(
     client: httpx.AsyncClient,
     gateways: dict[str, str],
     row: object,
     auth_map: dict[str, GatewayAuth] | None = None,
 ) -> tuple[str, str]:
-    """Try to deliver one row. Returns (status, last_error).
+    """Try to deliver one row. Returns (status, last_error); does not raise.
+
+    The caller keeps a whole batch in one transaction: an exception would undo
+    the record of what has been sent already, and it would be sent again.
 
     Selects per-agent auth via ``auth_map`` (resolved from ``AGENT_GATEWAY_AUTH``)
     with a legacy ``GATEWAY_WEBHOOK_TOKEN`` Bearer fallback. The request body
@@ -412,25 +408,25 @@ async def _deliver_one(
     url = gateways.get(to_agent)
     if not url:
         return "retry", f"no gateway URL for agent={to_agent}"
+    problem = _address_problem(url)
+    if problem:
+        return "retry", f"wrong address for agent={to_agent} in AGENT_GATEWAYS: {problem}"
 
     try:
         message = _format_virtual_prompt(
             row["from_agent"], to_agent, row["task_id"], json.loads(row["payload_json"])
         )
+        # Repackaged into the gateway webhook schema.
+        body_bytes = _serialize_gateway_body(
+            {"agentId": to_agent, "message": message, "chatId": OWNER_CHAT_ID}
+        )
     except Exception as exc:
         # Raising would end the batch without a record, and the same row would
         # stop every later batch. A retry would fail the same way.
         return "failed", f"payload cannot be rendered: {type(exc).__name__}"
-    # Repackage into gateway webhook schema.
-    body = {
-        "agentId": to_agent,
-        "message": message,
-        "chatId": OWNER_CHAT_ID,
-    }
 
     auth = _gateway_auth_for(to_agent, auth_map or {})
     headers: dict[str, str] = {"Content-Type": "application/json"}
-    body_bytes = _serialize_gateway_body(body)
 
     if auth.mode == "hmac":
         if not _hmac_outbound_enabled():
@@ -444,17 +440,18 @@ async def _deliver_one(
     try:
         resp = await client.post(url, content=body_bytes, headers=headers, timeout=HTTP_TIMEOUT_SEC)
     except httpx.TimeoutException as exc:
-        return "retry", f"timeout: {exc}"
+        return "retry", f"timeout: {_error_text(exc)}"
     except httpx.HTTPError as exc:
-        return "retry", f"http_error: {type(exc).__name__}: {exc}"
+        return "retry", f"http_error: {_error_text(exc)}"
+    except Exception as exc:  # for example a token with letters no header may have
+        return "retry", f"request for agent={to_agent} not sent: {_error_text(exc)}"
 
+    # The answer is not logged: a gateway may repeat the message or the token.
     if 200 <= resp.status_code < 300:
         return "acked", ""
-    if resp.status_code == 429:
-        return "retry", f"http_429"
-    if 400 <= resp.status_code < 500:
-        return "failed", f"http_{resp.status_code}: {resp.text[:200]}"
-    return "retry", f"http_{resp.status_code}: {resp.text[:200]}"
+    if 400 <= resp.status_code < 500 and resp.status_code != 429:
+        return "failed", f"http_{resp.status_code}"
+    return "retry", f"http_{resp.status_code}"
 
 
 async def run() -> None:

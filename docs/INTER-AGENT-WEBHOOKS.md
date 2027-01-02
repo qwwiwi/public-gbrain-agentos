@@ -161,7 +161,7 @@ delivery = mcp__gbrain-swarm__get_delivery(task_id="alice::bob::abc123")
 # }
 ```
 
-Текст ошибки `get_delivery` не возвращает: в базе он не хранится, смотри `last_error` в логах worker'а (`journalctl -u gbrain-swarm-worker`). `status=failed` = либо listener мёртв, либо AGENT_GATEWAYS не указывает на правильный URL, либо auth не сходится. См. секцию «Debugging» ниже.
+Текст ошибки `get_delivery` не возвращает: в базе он не хранится, смотри `last_error` в логах worker'а (`journalctl -u gbrain-swarm-worker`). Тело ответа listener'а туда не пишется, только код: в ответе могут оказаться ключи. Чужую доставку `get_delivery` не покажет (вернёт `null`), нужно право `swarm-all`: [security.md](security.md#messages-between-agents-and-the-task-board). `status=failed` = либо listener мёртв, либо AGENT_GATEWAYS не указывает на правильный URL, либо auth не сходится. См. секцию «Debugging» ниже.
 
 ---
 
@@ -467,13 +467,14 @@ ssh root@<vps> 'journalctl -u gbrain-swarm-worker --since "5 min ago" --no-pager
 
 | `last_error` начинается с... | Причина | Фикс |
 |---|---|---|
-| `ConnectionRefusedError` / `Cannot connect` | Listener мёртв | `ssh <listener-host> 'curl http://127.0.0.1:<port>/webhook'` — проверь что listener бинд. Если за SSH tunnel — `ps aux \| grep autossh` |
-| `404 Not Found` | Path ≠ `/webhook` | Проверь `AGENT_GATEWAYS` URL — listener может слушать `/inbox` или другой path |
-| `401 Unauthorized` | Auth mismatch | Сверь Bearer/HMAC secret между worker env (`AGENT_GATEWAY_AUTH` value) и listener env. После rotate'а одного — rotate второго. Частая причина при флоте: worker шлёт ОДИН общий токен, а у каждого listener-плагина свой — нужна per-agent token-map (worker берёт токен по `to_agent`, fallback на общий) |
-| `404 Not Found` + listener жив | Listener привязан к своему `agent_id` и отвергает чужой | Многие плагины-receiver'ы принимают только СВОЙ настроенный `agent_id` в теле POST (или поле вообще опущено), а чужое значение возвращают 404. Worker должен либо опускать `agentId`, либо слать значение, которое listener ждёт. Делай это per-agent — у legacy-listener'ов (напр. Hermes) поведение обратное: они матчат на реальное имя агента |
-| `Timeout (10s)` | Listener inject шаг слишком долгий | Listener должен возвращать 200 БЫСТРО (≤2s), inject делать async в background. Иначе worker считает доставку failed |
-| `502 Bad Gateway` | reverse SSH tunnel оборван | autossh должен пересоздать, но проверь `ServerAliveInterval`. Если NAT режет — поставь Tailscale |
-| `dns lookup failed` | AGENT_GATEWAYS URL содержит hostname который VPS не резолвит | Используй IP или Tailscale hostname |
+| `http_error: ConnectError` | Listener мёртв | `ssh <listener-host> 'curl http://127.0.0.1:<port>/webhook'` — проверь что listener бинд. Если за SSH tunnel — `ps aux \| grep autossh` |
+| `http_404` | Path ≠ `/webhook` | Проверь `AGENT_GATEWAYS` URL — listener может слушать `/inbox` или другой path |
+| `http_401` | Auth mismatch | Сверь Bearer/HMAC secret между worker env (`AGENT_GATEWAY_AUTH` value) и listener env. После rotate'а одного — rotate второго. Частая причина при флоте: worker шлёт ОДИН общий токен, а у каждого listener-плагина свой — нужна per-agent token-map (worker берёт токен по `to_agent`, fallback на общий) |
+| `http_404` + listener жив | Listener привязан к своему `agent_id` и отвергает чужой | Многие плагины-receiver'ы принимают только СВОЙ настроенный `agent_id` в теле POST (или поле вообще опущено), а чужое значение возвращают 404. Worker должен либо опускать `agentId`, либо слать значение, которое listener ждёт. Делай это per-agent — у legacy-listener'ов (напр. Hermes) поведение обратное: они матчат на реальное имя агента |
+| `timeout` (10s) | Listener inject шаг слишком долгий | Listener должен возвращать 200 БЫСТРО (≤2s), inject делать async в background. Иначе worker считает доставку failed |
+| `http_502` | reverse SSH tunnel оборван | autossh должен пересоздать, но проверь `ServerAliveInterval`. Если NAT режет — поставь Tailscale |
+| `wrong address ... in AGENT_GATEWAYS` | Адрес записан с ошибкой: нет `http://`, не тот порт, лишний знак | Исправь строку агента в `AGENT_GATEWAYS` и перезапусти worker. Остальные агенты продолжают получать сообщения |
+| `http_error: ConnectError: ... Name or service not known` | AGENT_GATEWAYS URL содержит hostname который VPS не резолвит | Используй IP или Tailscale hostname |
 
 ### Listener получает POST но inject не работает
 
@@ -502,7 +503,7 @@ journalctl -u hermes-webhook -f
 
 ## 9. Идемпотентность и replay
 
-`swarm.notify` с тем же `task_id` (или без него — auto-generated unique) — **не идемпотентен** на уровне outbox: каждый вызов создаёт новую запись. Однако если ты явно передаёшь `task_id`, повторный вызов с тем же значением вернёт ту же запись (на уровне Postgres UNIQUE constraint).
+`swarm.notify` без `task_id` каждый раз создаёт новую запись. Если передать свой `task_id`, повтор того же сообщения (тот же отправитель, получатель и payload) ничего не добавит и вернёт тот же id. Другое сообщение с уже занятым `task_id` не отправится: придёт ошибка с объяснением, выбери новый id.
 
 Для ручного replay failed delivery:
 

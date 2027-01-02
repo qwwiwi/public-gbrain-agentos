@@ -10,9 +10,10 @@ Usage:
 
 Scopes are vault folder names (see services/memory_mcp/path_guard.py), plus
 '10-tasks' (task board), 'swarm' (send and acknowledge messages between
-agents), 'slots' (slot tools) and '*' (everything). Any other name grants
-nothing and is refused. An agent that writes a folder, '10-tasks' or '*' may
-also send messages and read tasks; a recall-only one needs the right by name
+agents), 'swarm-all' (read scope: see the messages of all agents), 'slots'
+(slot tools) and '*' (everything). Any other name grants nothing and is
+refused. An agent that writes a folder, '10-tasks' or '*' may also send
+messages and read tasks; a recall-only one needs the right by name
 (docs/security.md).
 
 Behaviour:
@@ -42,7 +43,7 @@ sys.path.insert(0, str(REPO_ROOT))
 from services.memory_mcp.path_guard import ALLOWED_SCOPES  # noqa: E402
 
 # Vault folders, plus the scopes that are not folders and the wildcard.
-KNOWN_SCOPES = ALLOWED_SCOPES | {"10-tasks", "swarm", "slots", "*"}
+KNOWN_SCOPES = ALLOWED_SCOPES | {"10-tasks", "swarm", "swarm-all", "slots", "*"}
 
 
 def load_dotenv(path: Path) -> None:
