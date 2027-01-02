@@ -55,45 +55,280 @@ write_restore() {
   printf '#!/usr/bin/env bash\n'
   printf '# Puts this copy back. On the server: sudo bash %q\n' "$copy/restore.sh"
   printf 'set -euo pipefail\n'
-  printf 'db=%q owner=%q connection=(-h %q -p %q)\n' "$database" "$owner" "$pg_host" "$pg_port"
+  printf 'db=%q db_kb=%q owner=%q connection=(-h %q -p %q)\n' \
+    "$database" "$database_kb" "$owner" "$pg_host" "$pg_port"
+  printf 'backups=%q\n' "$backups"
+  printf 'items=('
+  printf ' %q' "${paths[@]%/}"
+  printf ' )\n'
   cat <<'RESTORE'
+# How it works: everything is unpacked and checked next to the working files and
+# the working database. Then the services stop, the files change places by
+# renames, and the last step renames the databases in one transaction. Until
+# that step is done the old state can be put back; after it the new one is
+# complete. The journal tells the next run what an interrupted one has moved.
+
 copy="$(cd "$(dirname "$0")" && pwd)"
 cd /
-new="${db}_restoring" old="${db}_before_$(date -u +%Y%m%d_%H%M%S)" units=()
+umask 077
+trap '' PIPE # a closed terminal must not stop it halfway
+journal="$backups/restore.unfinished"
+stamp="$(date -u +%Y%m%d_%H%M%S)"
+new="${db}_restoring" old="" from="$copy" new_role=""
+# Item number i: targets[i] goes to kept[i], staged[i] comes in its place.
+targets=() staged=() kept=()
+stages=() keeps=() units=()
+
+say() { printf '%s\n' "$*" || true; }
 as_postgres() { local tool="$1"; shift; sudo -u postgres "$tool" "${connection[@]}" "$@"; }
+exists() { [ -e "$1" ] || [ -L "$1" ]; }
+# rename(2) itself: mv would copy to another disk, or move into a folder.
+move() { LC_ALL=C perl -e 'rename($ARGV[0], $ARGV[1]) or die "$ARGV[0]: $!\n"' -- "$1" "$2"; }
+
+# count CATALOG COLUMN NAME: 1 or 0; nothing when PostgreSQL does not answer.
+count() {
+  printf "SELECT count(*) FROM %s WHERE %s = :'name';\n" "$1" "$2" \
+    | as_postgres psql -X -d postgres -qtA -v ON_ERROR_STOP=1 -v name="$3" || true
+}
+
+save_journal() {
+  declare -p new old from targets staged kept stages keeps units > "$journal.new" \
+    && mv -f -- "$journal.new" "$journal" && sync -f -- "$backups"
+}
+
+# Files back to their places. Safe to repeat: a staged copy that is not in its
+# folder is in use, and a kept one is missing from its place.
+put_back() {
+  local i target stage keep ok=yes
+  for i in "${!targets[@]}"; do
+    target="${targets[i]}" stage="${staged[i]}" keep="${kept[i]}"
+    if [ -n "$stage" ] && ! exists "$stage" && exists "$target"; then
+      move "$target" "$stage" || { ok=""; continue; }
+    fi
+    exists "$keep" || continue
+    if exists "$target"; then # somebody made a new one in the meantime
+      move "$target" "$keep.newer" || { ok=""; continue; }
+      echo "Kept aside: $keep.newer" >&2
+    fi
+    move "$keep" "$target" || ok=""
+  done
+  [ -n "$ok" ]
+}
+
+# What a run that changed nothing leaves behind.
+clean_up() {
+  rm -rf -- "${stages[@]}"
+  local folder
+  for folder in "${keeps[@]}"; do
+    [ ! -d "$folder" ] || find "$folder" -depth -type d -empty -delete
+  done
+}
+
+stuck() {
+  trap - EXIT
+  echo "[restore ERROR] $1 The restore is NOT finished, the services are stopped. Both versions are on the disk." >&2
+  echo "Fix the reason above and run the same command again, it puts everything back first: sudo bash $copy/restore.sh" >&2
+  exit 1
+}
 
 undo() {
-  as_postgres dropdb --if-exists "$new" || true
-  [ "${#units[@]}" -eq 0 ] || systemctl start "${units[@]}" || true
-  echo "[restore ERROR] $1 Nothing was changed: the database and the files are as they were." >&2
+  trap - EXIT
+  trap '' HUP INT TERM
+  set +e
+  local result="Nothing was changed"
+  if [ "${#targets[@]}" -gt 0 ]; then
+    result="Everything was put back"
+    put_back || stuck "$1 The files could not be put back."
+  fi
+  if [ "${#units[@]}" -gt 0 ] && ! systemctl start "${units[@]}"; then
+    echo "The services did not start: systemctl status 'gbrain-*'" >&2
+  fi
+  rm -f -- "$journal" "$journal.new" || stuck "$1"
+  as_postgres dropdb --if-exists "$new"
+  [ -z "$new_role" ] || as_postgres dropuser --if-exists "$owner"
+  clean_up
+  echo "[restore ERROR] $1 $result: the database and the files are as they were." >&2
   exit 1
+}
+
+finish() {
+  trap - EXIT
+  rm -rf -- "${stages[@]}" || true
+  say "Restored: the database $db, the notes, the settings and the keys."
+  [ -z "$old" ] || say "The database as it was before is kept under the name $old."
+  local folder
+  for folder in "${keeps[@]}"; do
+    if [ -n "$(find "$folder" ! -type d -print -quit)" ]; then
+      say "The files as they were before, with the notes made after the copy, are kept in $folder"
+    else # there was nothing before: a new server
+      find "$folder" -depth -type d -empty -delete || true
+    fi
+  done
+  say "The services are stopped. Run the installer again: it starts and checks them."
+  rm -f -- "$journal"
+  exit 0
 }
 
 [ "$(id -u)" -eq 0 ] || { echo "Run it with sudo." >&2; exit 1; }
+mkdir -p -- "$backups"
+exec 9< "$backups"
+flock -n 9 || { echo "[restore ERROR] Another restore is running. Wait until it ends." >&2; exit 1; }
+say "If this is cut off before a line that begins with \"Restored\" or an error, run the same command again:"
+say "  sudo bash $copy/restore.sh"
+
+if [ -f "$journal" ]; then
+  # shellcheck disable=SC1090
+  . "$journal"
+  case "$(count pg_database datname "$new")" in
+    0) # The last step was done, only the report is missing.
+      [ "$from" != "$copy" ] || finish
+      rm -rf -- "${stages[@]}"
+      ;;
+    1)
+      say "The previous restore was interrupted. Putting everything back first ..."
+      put_back || stuck "The files could not be put back."
+      clean_up
+      ;;
+    *) stuck "PostgreSQL does not answer (sudo systemctl start postgresql)." ;;
+  esac
+  # The services it stopped stay in "units" and in the journal until they run.
+  targets=() staged=() kept=() stages=() keeps=()
+  new="${db}_restoring" old="" from="$copy"
+fi
+trap 'undo "It was stopped."' EXIT
+trap 'exit 1' HUP INT TERM
+
+as_postgres dropdb --if-exists "$new" 2>/dev/null || undo "PostgreSQL does not answer (the reason: sudo systemctl status postgresql)."
 gzip -t "$copy/files.tar.gz" || undo "files.tar.gz is damaged."
 
-# The copy goes into a new database first. The working one is not touched yet.
-echo "Restoring the database $db ..."
+# One staging folder on every disk, so that a rename is enough later.
+declare -A stage_on=() base_of=() members_of=() need_on=() path_on=()
+for item in "${items[@]}"; do
+  target="/$item" base="$(dirname "/$item")"
+  # A mounted disk cannot be renamed itself, its contents can.
+  ! mountpoint -q -- "$target" || base="$target"
+  (umask 022 && mkdir -p -- "$base") || undo "Could not create $base."
+  disk="$(stat -c %d -- "$base") $(findmnt -nro TARGET -T "$base" || true)"
+  [ -n "${stage_on[$disk]:-}" ] || stage_on[$disk]="$base"
+  base_of[$item]="${stage_on[$disk]}"
+  members_of[${stage_on[$disk]}]+="$item"$'\n'
+done
+
+# need FOLDER KB: what will be written there, added up for every disk.
+need() {
+  local disk
+  disk="$(stat -c %d -- "$1")"
+  path_on[$disk]="$1"
+  need_on[$disk]=$((${need_on[$disk]:-0} + $2))
+}
+for base in "${!members_of[@]}"; do
+  mapfile -t members <<< "${members_of[$base]%$'\n'}"
+  kb="$(tar -tvzf "$copy/files.tar.gz" -- "${members[@]}" \
+    | awk '{ kb += int(($3 + 4095) / 4096) * 4 + 4 } END { print kb + 0 }')" \
+    || undo "files.tar.gz could not be read."
+  need "$base" "$kb"
+done
+data="$(as_postgres psql -X -d postgres -qtA -c 'SHOW data_directory')" \
+  || undo "PostgreSQL does not answer."
+# While loading, PostgreSQL also writes its log: as much again, up to 1 GB.
+need "$data" $((db_kb + (db_kb < 1048576 ? db_kb : 1048576)))
+for disk in "${!need_on[@]}"; do
+  free="$(df -k --output=avail -- "${path_on[$disk]}" | tail -n 1)"
+  [ "$free" -ge "${need_on[$disk]}" ] \
+    || undo "Not enough free space for ${path_on[$disk]}: $((need_on[$disk] / 1024 + 1)) MB needed, $((free / 1024)) MB free."
+done
+
+say "Unpacking and checking the files ..."
+for base in "${!members_of[@]}"; do
+  stage="$base/.gbrain_restoring" keep="$base/.gbrain_before_$stamp"
+  mapfile -t members <<< "${members_of[$base]%$'\n'}"
+  ! exists "$keep" || undo "$keep exists already. Try again."
+  rm -rf -- "$stage"
+  stages+=("$stage") keeps+=("$keep")
+  mkdir -- "$stage" || undo "Could not create $stage."
+  tar -xzpf "$copy/files.tar.gz" -C "$stage" -- "${members[@]}" \
+    || undo "The files could not be unpacked (the reason is above)."
+  # Compared with the copy byte by byte, with owners and modes.
+  tar -dzf "$copy/files.tar.gz" -C "$stage" -- "${members[@]}" >&2 \
+    || undo "The unpacked files differ from the copy (see above)."
+done
+
+say "Restoring the database $db ..."
+case "$(count pg_roles rolname "$owner")" in
+  1) ;;
+  0) # a new server; the installer gives it the password
+    new_role=yes
+    as_postgres createuser "$owner" || undo "Could not create the database user $owner."
+    ;;
+  *) undo "PostgreSQL does not answer." ;;
+esac
 as_postgres createdb -O "$owner" "$new" || undo "Could not create a database."
 as_postgres pg_restore --exit-on-error -d "$new" < "$copy/database.dump" \
   || undo "The copy of the database could not be read."
+case "$(count pg_database datname "$db")" in
+  1) old="${db}_before_$stamp" ;;
+  0) ;;
+  *) undo "PostgreSQL does not answer." ;;
+esac
+sync -f -- "${stages[@]}" || undo "The files could not be written to the disk."
 
-mapfile -t units < <(systemctl list-units --plain --no-legend --state=active 'gbrain-*' | awk '{print $1}')
-[ "${#units[@]}" -eq 0 ] || systemctl stop "${units[@]}"
-as_postgres psql -d postgres -q --single-transaction -v ON_ERROR_STOP=1 \
-  -v db="$db" -v new="$new" -v old="$old" <<'SQL' || undo "Something else still uses the database."
-ALTER DATABASE :"db" RENAME TO :"old";
+mapfile -t active < <(systemctl list-units --plain --no-legend --state=active 'gbrain-*' | awk '{print $1}')
+for unit in "${active[@]}"; do
+  case " ${units[*]} " in *" $unit "*) ;; *) units+=("$unit") ;; esac
+done
+save_journal || undo "Could not write $journal."
+[ "${#units[@]}" -eq 0 ] || systemctl stop "${units[@]}" || undo "The services could not be stopped."
+
+plan() { targets+=("$1") staged+=("$2") kept+=("$3"); }
+plan_all() {
+  local item base target stage keep path name
+  shopt -s dotglob nullglob
+  for item in "${items[@]}"; do
+    base="${base_of[$item]}" target="/$item"
+    stage="$base/.gbrain_restoring/$item" keep="$base/.gbrain_before_$stamp/$item"
+    (umask 022 && mkdir -p -- "$(dirname "$target")") && mkdir -p -- "$(dirname "$keep")" || return 1
+    if ! mountpoint -q -- "$target"; then
+      plan "$target" "$stage" "$keep"
+      continue
+    fi
+    mkdir -p -- "$keep" || return 1
+    for path in "$stage"/*; do
+      name="${path##*/}"
+      case "$name" in lost+found|.gbrain_before_*|.gbrain_restoring) continue ;; esac
+      plan "$target/$name" "$path" "$keep/$name"
+    done
+    for path in "$target"/*; do
+      name="${path##*/}"
+      case "$name" in lost+found|.gbrain_before_*|.gbrain_restoring) continue ;; esac
+      exists "$stage/$name" || plan "$path" "" "$keep/$name"
+    done
+  done
+}
+plan_all || { targets=(); undo "Could not prepare the folders for the previous files."; }
+save_journal || { targets=(); undo "Could not write $journal."; }
+
+# From here to the end nothing may interrupt it: a lost connection, Ctrl+C.
+trap '' HUP INT TERM
+for i in "${!targets[@]}"; do
+  ! exists "${targets[i]}" || move "${targets[i]}" "${kept[i]}" \
+    || undo "${targets[i]} could not be replaced (the reason is above)."
+  [ -z "${staged[i]}" ] || move "${staged[i]}" "${targets[i]}" \
+    || undo "${targets[i]} could not be replaced (the reason is above)."
+done
+sync -f -- "${keeps[@]}" || undo "The files could not be written to the disk."
+
+# The last step. The old database may be missing: a new server.
+as_postgres psql -X -d postgres -q --single-transaction -v ON_ERROR_STOP=1 \
+  -v db="$db" -v new="$new" -v old="$old" <<'SQL' || true
+SELECT format('ALTER DATABASE %I RENAME TO %I', :'db', :'old') WHERE :'old' <> '' \gexec
 ALTER DATABASE :"new" RENAME TO :"db";
 SQL
-
-tar -xzpf "$copy/files.tar.gz" -C / || {
-  echo "[restore ERROR] The database is restored, some of the files are not (the reason is above)." >&2
-  echo "Fix it and repeat: sudo tar -xzpf '$copy/files.tar.gz' -C /" >&2
-  exit 1
-}
-echo "Restored: the database $db, the notes, the settings and the keys."
-echo "The database as it was before is kept under the name $old."
-echo "The services are stopped. Run the installer again: it starts and checks them."
+# Asked, not assumed: the connection can break after the work is done.
+case "$(count pg_database datname "$new")" in
+  0) finish ;;
+  1) undo "The database could not be replaced (the reason is above; does something else still use it?)." ;;
+  *) stuck "PostgreSQL does not answer (sudo systemctl start postgresql)." ;;
+esac
 RESTORE
 }
 
@@ -123,7 +358,7 @@ main() {
   vault="$(realpath -m -- "$(setting VAULT_ROOT "$install_dir/vault")")" # where a link leads
   [ -d "$vault" ] || die "the folder with the notes does not exist: $vault"
 
-  local backups="${BACKUP_DIR:-/var/backups/gbrain}"
+  backups="$(realpath -m -- "${BACKUP_DIR:-/var/backups/gbrain}")"
   copy="$backups/$(date -u +%Y-%m-%d-%H%M%S)"
   mkdir -p -- "$backups"
   # A folder without ".unfinished" in its name is always a complete copy.
@@ -144,9 +379,16 @@ main() {
       || die "there is no table $table in the database $database. Is it the right one?"
   done
 
+  # How much space restore.sh has to find.
+  database_kb="$(sudo -u postgres psql -X -h "$pg_host" -p "$pg_port" -d "$database" -qtA \
+    -c 'SELECT pg_database_size(current_database()) / 1024')" \
+    || die "the size of the database $database is unknown (the reason is above)"
+
   echo "Copying the notes from $vault and the settings ..."
-  local path paths=("${vault#/}/")
+  local path
+  paths=("${vault#/}/")
   for path in "$settings" "$install_dir/secrets" "$install_dir/VERSION" "$etc_dir" /etc/caddy; do
+    case "$path" in "$vault"/*) continue ;; esac # it is in the copy already
     [ ! -e "$path" ] || paths+=("${path#/}")
   done
   tar -C / -czf "$work/files.tar.gz" -- "${paths[@]}" \

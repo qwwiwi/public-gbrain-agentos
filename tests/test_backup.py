@@ -6,6 +6,7 @@ The script is given to bash on stdin, as docs/upgrading.md does over ssh. Only
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -71,6 +72,46 @@ class Server:
             cwd=self.root, capture_output=True, encoding="utf-8", timeout=60,
         )
 
+    def restore(self, copy: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", str(copy / "restore.sh")], env=self.env, cwd=self.root,
+            stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=60,
+        )
+
+    def stub(self, name: str, body: str) -> None:
+        """Put a program in front of the real one; $REAL in the body is its path."""
+        real = shutil.which(name, path=self.env["PATH"].split(":", 1)[1])
+        (self.stubs / name).write_text(f'#!/bin/bash\nREAL="{real}"\n{body}\n', encoding="utf-8")
+        (self.stubs / name).chmod(0o755)
+
+    def spoil(self) -> None:
+        """Changes made after the copy: what the server is like before a restore."""
+        self.sql("UPDATE delivery_outbox SET task_id = 'after'")
+        self.note.write_text("spoiled\n", encoding="utf-8")
+        (self.vault / "30-decisions" / "newer.md").write_text("newer\n", encoding="utf-8")
+        (self.install / "secrets" / "admin.token").write_text("other\n", encoding="utf-8")
+        (self.install / "VERSION").write_text("0.2.0\n", encoding="utf-8")
+        with self.settings.open("a", encoding="utf-8") as file:
+            file.write("MY_KEY=changed\n")
+
+    def state(self) -> dict[str, object]:
+        """The database and every file, with its mode. Equal: nothing changed."""
+        own = {self.copies, self.stubs, self.root / "calls", self.root / "systemctl"}
+        files: dict[str, object] = {}
+        for path in sorted(self.root.rglob("*")):
+            if own.isdisjoint({path, *path.parents}):
+                mode = oct(path.stat().st_mode)
+                content = path.read_text(encoding="utf-8") if path.is_file() else ""
+                files[str(path.relative_to(self.root))] = (mode, content)
+        files["databases"] = self.databases()
+        files["message"] = self.sql("SELECT task_id FROM delivery_outbox")
+        return files
+
+    def services(self) -> list[str]:
+        """What systemctl was told to do, in order."""
+        log = self.root / "systemctl"
+        return [line.split()[0] for line in log.read_text().splitlines()] if log.exists() else []
+
     def databases(self) -> set[str]:
         return set(self.sql("SELECT datname FROM pg_database", "postgres").splitlines())
 
@@ -103,6 +144,13 @@ def _copy(done: subprocess.CompletedProcess[str]) -> Path:
     return Path(found.group(1))
 
 
+def _kept_files(server: Server, output: str) -> Path:
+    """The folder with the previous files: the output names it."""
+    (kept,) = server.root.rglob(".gbrain_before_*")
+    assert str(kept) in output
+    return kept
+
+
 def test_copy_brings_back_the_database_and_the_files(server: Server) -> None:
     done = server.backup()
     copy = _copy(done)
@@ -120,10 +168,7 @@ def test_copy_brings_back_the_database_and_the_files(server: Server) -> None:
     (server.install / "secrets" / "admin.token").unlink()
     server.settings.write_text(server.settings.read_text() + "PG_USER=broken\n", encoding="utf-8")
 
-    back = subprocess.run(
-        ["bash", str(copy / "restore.sh")], env=server.env, cwd=server.root,
-        stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=60,
-    )
+    back = server.restore(copy)
 
     assert back.returncode == 0, back.stderr
     assert server.sql("SELECT task_id FROM delivery_outbox") == "before"
@@ -131,7 +176,13 @@ def test_copy_brings_back_the_database_and_the_files(server: Server) -> None:
     assert server.sql(owner) == "gbrain"
     assert server.sql("SET ROLE gbrain; SELECT count(*) FROM agent_tokens") == "0"
     assert server.note.read_text(encoding="utf-8") == "first\n"
-    assert newer.exists()
+    # The notes are those of the copy, as the database is. The others are kept.
+    assert not newer.exists()
+    kept_files = _kept_files(server, back.stdout)
+    assert (kept_files / str(newer)[1:]).read_text(encoding="utf-8") == "newer\n"
+    assert (kept_files / str(server.note)[1:]).read_text(encoding="utf-8") == "spoiled\n"
+    assert "broken" in (kept_files / str(server.settings)[1:]).read_text(encoding="utf-8")
+    assert kept_files.stat().st_mode & 0o077 == 0
     assert (server.install / "secrets" / "admin.token").exists()
     assert "broken" not in server.settings.read_text(encoding="utf-8")
     assert "stop gbrain-recall-mcp.service" in (server.root / "systemctl").read_text(encoding="utf-8")
@@ -141,22 +192,276 @@ def test_copy_brings_back_the_database_and_the_files(server: Server) -> None:
     assert kept in back.stdout
 
 
-def test_restore_that_fails_leaves_the_server_as_it_was(server: Server) -> None:
+@pytest.mark.parametrize(
+    "problem", ["dump-cut", "files-cut", "extraction-stops", "extraction-spoils", "no-space"]
+)
+def test_restore_that_cannot_prepare_touches_nothing(server: Server, problem: str) -> None:
     copy = _copy(server.backup())
-    dump = copy / "database.dump"
-    dump.write_bytes(dump.read_bytes()[:-1])
-    server.note.write_text("current\n", encoding="utf-8")
+    server.spoil()
+    before = server.state()
+    if problem == "dump-cut":
+        (copy / "database.dump").write_bytes((copy / "database.dump").read_bytes()[:-1])
+    elif problem == "files-cut":
+        (copy / "files.tar.gz").write_bytes((copy / "files.tar.gz").read_bytes()[:-20])
+    elif problem == "no-space":
+        server.stub("df", "echo Avail; echo 3")
+    else:
+        # Everything is unpacked, then one note is cut short: a full disk. The
+        # second time tar does not notice.
+        server.stub("tar", f"""
+"$REAL" "$@" || exit
+[[ $1 == -x* ]] || exit 0
+while [ "$1" != -C ]; do shift; done
+find "$2" -path '*{server.note.name}' -exec truncate -s 2 {{}} +
+[ {problem} = extraction-spoils ] || {{ echo 'No space left on device' >&2; exit 2; }}""")
 
-    back = subprocess.run(
-        ["bash", str(copy / "restore.sh")], env=server.env, capture_output=True,
-        encoding="utf-8", timeout=60,
-    )
+    back = server.restore(copy)
 
     assert back.returncode != 0
     assert "Nothing was changed" in back.stderr
+    assert "Restored: " not in back.stdout
+    assert server.state() == before
+    assert server.services() == []
+    if problem == "no-space":
+        assert "free space" in back.stderr
+
+
+# Every rename of a file goes through one program. $n is the number of the call.
+COUNT = 'n=$(($(cat "$HOME/calls" 2>/dev/null || echo 0) + 1)); echo "$n" > "$HOME/calls"\n'
+RENAMES = 10  # five files and folders: the old one away, the new one in
+
+
+@pytest.mark.parametrize("failing", range(1, RENAMES + 1))
+def test_failure_in_the_middle_of_the_swap_puts_everything_back(
+    server: Server, failing: int
+) -> None:
+    copy = _copy(server.backup())
+    server.spoil()
+    before = server.state()
+    server.stub("perl", COUNT + f'[ "$n" != {failing} ] || {{ echo "broken disk" >&2; exit 1; }}\nexec "$REAL" "$@"')
+
+    back = server.restore(copy)
+
+    assert back.returncode != 0
+    assert "Everything was put back" in back.stderr
+    assert server.state() == before
+    assert server.services() == ["stop", "start"]
+
+
+def test_failure_between_the_files_and_the_database_puts_everything_back(server: Server) -> None:
+    copy = _copy(server.backup())
+    server.spoil()
+    before = server.state()
+    # Somebody looks into the database: it cannot be renamed.
+    with subprocess.Popen(
+        ["psql", "-qtA", "-d", DATABASE], env=server.env, encoding="utf-8",
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    ) as reader:
+        assert reader.stdin is not None and reader.stdout is not None
+        reader.stdin.write("SELECT 1;\n")
+        reader.stdin.flush()
+        assert reader.stdout.readline() == "1\n"
+        back = server.restore(copy)
+        reader.stdin.close()
+
+    assert back.returncode != 0
+    assert "Everything was put back" in back.stderr
+    assert server.state() == before
+    assert server.services() == ["stop", "start"]
+
+
+def _assert_restored(server: Server, output: str) -> None:
+    assert "Restored: " in output
+    assert server.sql("SELECT task_id FROM delivery_outbox") == "before"
+    assert server.note.read_text(encoding="utf-8") == "first\n"
+    assert not (server.vault / "30-decisions" / "newer.md").exists()
+    assert (server.install / "VERSION").read_text(encoding="utf-8") == "0.1.9\n"
+    assert (server.install / "secrets" / "admin.token").read_text(encoding="utf-8") == "token\n"
+    assert "changed" not in server.settings.read_text(encoding="utf-8")
+    # The previous version is whole too.
+    (database,) = server.databases() - {"postgres", "template0", "template1", DATABASE}
+    assert database in output
+    assert server.sql("SELECT task_id FROM delivery_outbox", database) == "after"
+    kept = _kept_files(server, output)
+    for path, content in (
+        (server.note, "spoiled\n"), (server.note.with_name("newer.md"), "newer\n"),
+        (server.install / "VERSION", "0.2.0\n"),
+        (server.install / "secrets" / "admin.token", "other\n"),
+    ):
+        assert (kept / str(path)[1:]).read_text(encoding="utf-8") == content
+    assert "changed" in (kept / str(server.settings)[1:]).read_text(encoding="utf-8")
+    assert not list(server.root.rglob(".gbrain_restoring"))
+    assert [path.name for path in server.copies.iterdir() if path.is_file()] == []
+
+
+KILLS = [
+    pytest.param("perl", 'kill -9 "$PPID"', id="before-the-files"),
+    *(pytest.param("perl", COUNT + f'"$REAL" "$@"; code=$?; [ "$n" != {n} ] || kill -9 "$PPID"; exit "$code"', id=f"after-rename-{n}")
+      for n in range(1, RENAMES + 1)),
+    pytest.param("psql", '"$REAL" "$@"; code=$?; [[ "$*" != *old=* ]] || kill -9 "$PPID"; exit "$code"', id="after-the-database"),
+    pytest.param("psql", '[[ "$*" != *old=* ]] || { kill -9 "$PPID"; exit 1; }; exec "$REAL" "$@"', id="before-the-database"),
+    pytest.param("pg_restore", 'kill -9 "$PPID"', id="while-preparing"),
+]
+
+
+@pytest.mark.parametrize(("program", "body"), KILLS)
+def test_killed_restore_is_finished_by_the_same_command(
+    server: Server, program: str, body: str
+) -> None:
+    copy = _copy(server.backup())
+    server.spoil()
+    server.stub(program, body)
+
+    killed = server.restore(copy)
+
+    assert killed.returncode == -9
+    # Said in advance: a killed script cannot say anything.
+    assert "run the same command again" in killed.stdout
+    (server.stubs / program).unlink()
+    again = server.restore(copy)
+    assert again.returncode == 0, again.stderr
+    _assert_restored(server, again.stdout)
+
+
+@pytest.mark.parametrize("killed_at", [1, 2, 3, RENAMES])
+def test_second_try_that_fails_still_puts_the_old_state_back(
+    server: Server, killed_at: int
+) -> None:
+    copy = _copy(server.backup())
+    server.spoil()
+    before = server.state()
+    server.stub("perl", COUNT + f'"$REAL" "$@"; code=$?; [ "$n" != {killed_at} ] || kill -9 "$PPID"; exit "$code"')
+    assert server.restore(copy).returncode == -9
+    (server.stubs / "perl").unlink()
+    server.stub("df", "echo Avail; echo 3")
+
+    again = server.restore(copy)
+
+    assert again.returncode != 0
+    assert server.state() == before
+    assert server.services() == ["stop", "start"]
+
+
+def test_interrupted_restore_is_undone_from_another_copy_too(server: Server) -> None:
+    """Such as one downloaded and put into another folder."""
+    copy = _copy(server.backup())
+    other = Path(shutil.copytree(copy, server.copies / "other"))
+    server.spoil()
+    server.stub("perl", COUNT + '[ "$n" != 4 ] || kill -9 "$PPID"\nexec "$REAL" "$@"')
+    assert server.restore(copy).returncode == -9
+    (server.stubs / "perl").unlink()
+
+    again = server.restore(other)
+
+    assert again.returncode == 0, again.stderr
+    _assert_restored(server, again.stdout)
+
+
+@pytest.mark.parametrize("signal", ["HUP", "TERM", "INT"])
+def test_lost_connection_does_not_stop_the_swap_halfway(server: Server, signal: str) -> None:
+    copy = _copy(server.backup())
+    server.spoil()
+    server.stub("perl", COUNT + f'[ "$n" != 3 ] || kill -{signal} "$PPID"\nexec "$REAL" "$@"')
+
+    back = server.restore(copy)
+
+    assert back.returncode == 0, back.stderr
+    _assert_restored(server, back.stdout)
+
+
+def test_stop_before_the_swap_leaves_everything(server: Server) -> None:
+    copy = _copy(server.backup())
+    server.spoil()
+    before = server.state()
+    server.stub("pg_restore", 'kill -TERM "$PPID"; exec "$REAL" "$@"')
+
+    back = server.restore(copy)
+
+    assert back.returncode != 0
+    assert "Nothing was changed" in back.stderr
+    assert server.state() == before
+
+
+@pytest.mark.parametrize("without_role", [False, True], ids=["database", "database-and-role"])
+def test_restore_on_a_server_without_the_database(server: Server, without_role: bool) -> None:
+    """A new server: the installer made a database with the default name, or none."""
+    copy = _copy(server.backup())
+    server.sql(f'DROP DATABASE "{DATABASE}"', "postgres")
+    if without_role:
+        server.sql("DROP ROLE gbrain", "postgres")
+    for folder in (server.install, server.etc, server.vault):
+        shutil.rmtree(folder)
+
+    back = server.restore(copy)
+
+    assert back.returncode == 0, back.stderr
+    assert server.sql("SELECT task_id FROM delivery_outbox") == "before"
     assert server.databases() == {"postgres", "template0", "template1", DATABASE}
-    assert server.note.read_text(encoding="utf-8") == "current\n"
-    assert not (server.root / "systemctl").exists()
+    assert server.sql("SET ROLE gbrain; SELECT count(*) FROM agent_tokens") == "0"
+    assert server.sql("SELECT rolcanlogin FROM pg_roles WHERE rolname = 'gbrain'", "postgres") == (
+        "t" if without_role else "f"
+    )
+    assert server.note.read_text(encoding="utf-8") == "first\n"
+    assert "_before_" not in back.stdout
+
+
+def test_failed_restore_without_the_database_leaves_none(server: Server) -> None:
+    copy = _copy(server.backup())
+    server.sql(f'DROP DATABASE "{DATABASE}"', "postgres")
+    server.sql("DROP ROLE gbrain", "postgres")
+    (copy / "database.dump").write_bytes((copy / "database.dump").read_bytes()[:-1])
+
+    back = server.restore(copy)
+
+    assert "Nothing was changed" in back.stderr
+    assert server.databases() == {"postgres", "template0", "template1"}
+    assert server.sql("SELECT count(*) FROM pg_roles WHERE rolname = 'gbrain'", "postgres") == "0"
+
+
+def test_restored_files_keep_their_modes(server: Server) -> None:
+    modes = {
+        server.vault: 0o2750, server.note.parent: 0o775, server.note: 0o664,
+        server.install / "secrets": 0o700, server.install / "secrets" / "admin.token": 0o600,
+        server.settings: 0o600, server.etc: 0o710, server.install / "VERSION": 0o644,
+    }
+    for path, mode in modes.items():
+        path.chmod(mode)
+    copy = _copy(server.backup())
+    for path in reversed(modes):
+        path.chmod(0o755 if path.is_dir() else 0o666)
+
+    assert server.restore(copy).returncode == 0
+
+    assert {path: path.stat().st_mode & 0o7777 for path in modes} == modes
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["restored", "put-back"])
+def test_vault_on_its_own_disk(server: Server, fails: bool) -> None:
+    """A mounted folder cannot be renamed: what is inside it is swapped."""
+    copy = _copy(server.backup())
+    server.spoil()
+    (server.vault / "made later").mkdir()
+    (server.vault / ".hidden").write_text("later\n", encoding="utf-8")
+    before = server.state()
+    inode = server.vault.stat().st_ino
+    server.stub("mountpoint", f'[ "${{@: -1}}" = "{server.vault}" ]')
+    if fails:
+        server.stub("perl", COUNT + '[ "$n" != 4 ] || exit 1\nexec "$REAL" "$@"')
+
+    back = server.restore(copy)
+
+    assert server.vault.stat().st_ino == inode
+    if fails:
+        assert "Everything was put back" in back.stderr
+        assert server.state() == before
+        return
+    assert back.returncode == 0, back.stderr
+    assert server.note.read_text(encoding="utf-8") == "first\n"
+    (kept,) = server.vault.glob(".gbrain_before_*")
+    assert str(kept) in back.stdout
+    assert {path.name for path in server.vault.iterdir()} == {"30-decisions", kept.name}
+    assert (kept / str(server.vault)[1:] / ".hidden").read_text(encoding="utf-8") == "later\n"
+    assert (kept / str(server.note)[1:]).read_text(encoding="utf-8") == "spoiled\n"
 
 
 @pytest.mark.parametrize(

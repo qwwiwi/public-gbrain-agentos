@@ -501,7 +501,7 @@ ssh <USER>@<VPS_IP> 'sudo bash -s' < scripts/backup.sh
 
 It copies the database, the notes, the settings and the keys into a folder in `/var/backups/gbrain/` on the server, checks the copy and prints where it is. If it prints `NO COPY WAS MADE`, the reason is in the line above. Old copies are not deleted: look at them with `sudo ls /var/backups/gbrain` now and then.
 
-Download a copy from time to time: one that lies on the same server is lost together with it. To put a copy back, run `sudo bash /var/backups/gbrain/<folder>/restore.sh` on the server and then the installer.
+Download a copy from time to time: one that lies on the same server is lost together with it. To put a copy back, run `sudo bash /var/backups/gbrain/<folder>/restore.sh` on the server and then the installer. It brings back all of it or nothing, and keeps the database and the files it replaced; if it was cut off, run it again before anything else.
 
 **Version and upgrading.** `cat /opt/gbrain/VERSION` shows what is installed. No such file means an install from before version 0.2.0. Steps, backup included: [upgrading.md](upgrading.md) (in Russian).
 
