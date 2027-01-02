@@ -58,6 +58,7 @@ write_restore() {
   printf 'db=%q db_kb=%q owner=%q connection=(-h %q -p %q)\n' \
     "$database" "$database_kb" "$owner" "$pg_host" "$pg_port"
   printf 'backups=%q\n' "$backups"
+  printf 'database_acl=%q\n' "$database_acl"
   printf 'items=('
   printf ' %q' "${paths[@]%/}"
   printf ' )\n'
@@ -66,7 +67,8 @@ write_restore() {
 # the working database. Then the services stop, the files change places by
 # renames, and the last step renames the databases in one transaction. Until
 # that step is done the old state can be put back; after it the new one is
-# complete. The journal tells the next run what an interrupted one has moved.
+# complete. The journal tells the next run what an interrupted one has moved and
+# which temporary database it has made. No other database is ever dropped.
 
 copy="$(cd "$(dirname "$0")" && pwd)"
 cd /
@@ -74,7 +76,9 @@ umask 077
 trap '' PIPE # a closed terminal must not stop it halfway
 journal="$backups/restore.unfinished"
 stamp="$(date -u +%Y%m%d_%H%M%S)"
-new="${db}_restoring" old="" from="$copy" new_role=""
+# "new" is the temporary database: empty, or a name this tool has made up.
+# "step": preparing (nothing is moved), swapping, undone (everything is back).
+new="" old="" from="$copy" new_role="" step="" checked=""
 # Item number i: targets[i] goes to kept[i], staged[i] comes in its place.
 targets=() staged=() kept=()
 stages=() keeps=() units=()
@@ -92,7 +96,7 @@ count() {
 }
 
 save_journal() {
-  declare -p new old from targets staged kept stages keeps units > "$journal.new" \
+  declare -p step new old from targets staged kept stages keeps units > "$journal.new" \
     && mv -f -- "$journal.new" "$journal" && sync -f -- "$backups"
 }
 
@@ -114,6 +118,15 @@ put_back() {
   done
   [ -n "$ok" ]
 }
+
+# The files are back: written down before anything of that run is removed.
+rolled_back() {
+  step=undone targets=() staged=() kept=()
+  # If the disk is too full to write it, no journal says the same.
+  save_journal || rm -f -- "$journal" "$journal.new"
+}
+
+drop_temporary() { [ -z "$new" ] || as_postgres dropdb --if-exists "$new"; }
 
 # What a run that changed nothing leaves behind.
 clean_up() {
@@ -140,13 +153,19 @@ undo() {
     result="Everything was put back"
     put_back || stuck "$1 The files could not be put back."
   fi
+  [ ! -f "$journal" ] || rolled_back || stuck "$1"
   if [ "${#units[@]}" -gt 0 ] && ! systemctl start "${units[@]}"; then
     echo "The services did not start: systemctl status 'gbrain-*'" >&2
   fi
-  rm -f -- "$journal" "$journal.new" || stuck "$1"
-  as_postgres dropdb --if-exists "$new"
+  # The journal goes last, and stays while the temporary database does: one of
+  # an earlier run is not dropped before this copy is checked.
+  local gone=yes
+  if [ -n "$new" ]; then
+    { [ -n "$checked" ] && drop_temporary; } || gone=""
+  fi
   [ -z "$new_role" ] || as_postgres dropuser --if-exists "$owner"
   clean_up
+  [ -z "$gone" ] || rm -f -- "$journal" "$journal.new"
   echo "[restore ERROR] $1 $result: the database and the files are as they were." >&2
   exit 1
 }
@@ -179,27 +198,35 @@ say "  sudo bash $copy/restore.sh"
 if [ -f "$journal" ]; then
   # shellcheck disable=SC1090
   . "$journal"
-  case "$(count pg_database datname "$new")" in
-    0) # The last step was done, only the report is missing.
-      [ "$from" != "$copy" ] || finish
-      rm -rf -- "${stages[@]}"
+  case "$step" in
+    preparing|undone) ;; # nothing is moved
+    *)
+      case "$(count pg_database datname "$new")" in
+        0) # The last step was done, only the report is missing.
+          [ "$from" != "$copy" ] || finish
+          rm -rf -- "${stages[@]}"
+          new="" stages=() keeps=()
+          ;;
+        1)
+          say "The previous restore was interrupted. Putting everything back first ..."
+          put_back || stuck "The files could not be put back."
+          rolled_back || stuck "Could not write $journal."
+          ;;
+        *) stuck "PostgreSQL does not answer (sudo systemctl start postgresql)." ;;
+      esac
       ;;
-    1)
-      say "The previous restore was interrupted. Putting everything back first ..."
-      put_back || stuck "The files could not be put back."
-      clean_up
-      ;;
-    *) stuck "PostgreSQL does not answer (sudo systemctl start postgresql)." ;;
   esac
   # The services it stopped stay in "units" and in the journal until they run.
-  targets=() staged=() kept=() stages=() keeps=()
-  new="${db}_restoring" old="" from="$copy"
 fi
 trap 'undo "It was stopped."' EXIT
 trap 'exit 1' HUP INT TERM
 
-as_postgres dropdb --if-exists "$new" 2>/dev/null || undo "PostgreSQL does not answer (the reason: sudo systemctl status postgresql)."
 gzip -t "$copy/files.tar.gz" || undo "files.tar.gz is damaged."
+checked=yes
+# What an interrupted run left: its temporary database and unpacked files.
+drop_temporary || undo "The temporary database $new could not be removed (the reason is above)."
+clean_up
+new="" old="" from="$copy" targets=() staged=() kept=() stages=() keeps=()
 
 # One staging folder on every disk, so that a rename is enough later.
 declare -A stage_on=() base_of=() members_of=() need_on=() path_on=()
@@ -229,7 +256,7 @@ for base in "${!members_of[@]}"; do
   need "$base" "$kb"
 done
 data="$(as_postgres psql -X -d postgres -qtA -c 'SHOW data_directory')" \
-  || undo "PostgreSQL does not answer."
+  || undo "PostgreSQL does not answer (the reason: sudo systemctl status postgresql)."
 # While loading, PostgreSQL also writes its log: as much again, up to 1 GB.
 need "$data" $((db_kb + (db_kb < 1048576 ? db_kb : 1048576)))
 for disk in "${!need_on[@]}"; do
@@ -262,7 +289,23 @@ case "$(count pg_roles rolname "$owner")" in
     ;;
   *) undo "PostgreSQL does not answer." ;;
 esac
+# A name of this run only, written down before the database exists.
+new="gbrain_restoring_$(tr -d - < /proc/sys/kernel/random/uuid)" step=preparing
+save_journal || { new=""; undo "Could not write $journal."; }
 as_postgres createdb -O "$owner" "$new" || undo "Could not create a database."
+# The rights on the database itself, before anything is in it. pg_restore does
+# not bring them to a database with another name. A role that is not here is
+# skipped.
+if [ -n "$database_acl" ]; then
+  as_postgres psql -X -d postgres -q --single-transaction -v ON_ERROR_STOP=1 \
+    -v new="$new" -v acl="$database_acl" > /dev/null <<'SQL' || undo "The rights on the database could not be restored."
+SELECT format('REVOKE ALL ON DATABASE %I FROM PUBLIC', :'new') \gexec
+SELECT format('GRANT %s ON DATABASE %I TO %s %s', p, :'new', coalesce(quote_ident(r), 'PUBLIC'),
+              CASE WHEN g THEN 'WITH GRANT OPTION' END)
+  FROM json_to_recordset(:'acl') AS a(p text, r text, g boolean)
+ WHERE r IS NULL OR r IN (SELECT rolname FROM pg_roles) \gexec
+SQL
+fi
 as_postgres pg_restore --exit-on-error -d "$new" < "$copy/database.dump" \
   || undo "The copy of the database could not be read."
 case "$(count pg_database datname "$db")" in
@@ -276,6 +319,7 @@ mapfile -t active < <(systemctl list-units --plain --no-legend --state=active 'g
 for unit in "${active[@]}"; do
   case " ${units[*]} " in *" $unit "*) ;; *) units+=("$unit") ;; esac
 done
+step=swapping
 save_journal || undo "Could not write $journal."
 [ "${#units[@]}" -eq 0 ] || systemctl stop "${units[@]}" || undo "The services could not be stopped."
 
@@ -383,6 +427,14 @@ main() {
   database_kb="$(sudo -u postgres psql -X -h "$pg_host" -p "$pg_port" -d "$database" -qtA \
     -c 'SELECT pg_database_size(current_database()) / 1024')" \
     || die "the size of the database $database is unknown (the reason is above)"
+
+  # Empty: the rights are the default ones.
+  database_acl="$(sudo -u postgres psql -X -h "$pg_host" -p "$pg_port" -d "$database" -qtA -c "
+    SELECT (SELECT coalesce(json_agg(json_build_object(
+              'p', a.privilege_type, 'r', r.rolname, 'g', a.is_grantable)), '[]')
+              FROM aclexplode(d.datacl) a LEFT JOIN pg_roles r ON r.oid = a.grantee)
+      FROM pg_database d WHERE d.datname = current_database() AND d.datacl IS NOT NULL")" \
+    || die "the rights on the database $database are unknown (the reason is above)"
 
   echo "Copying the notes from $vault and the settings ..."
   local path

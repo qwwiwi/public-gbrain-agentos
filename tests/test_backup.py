@@ -528,3 +528,176 @@ def test_guides_use_the_script_and_not_a_bare_dump() -> None:
         text = (REPO_ROOT / "docs" / guide).read_text(encoding="utf-8")
         assert command in text, guide
         assert not re.search(r"pg_dump[^`\n]*\|", text), guide
+
+
+OTHERS = {"postgres", "template0", "template1"}
+# The temporary database had this name once. It may belong to somebody else.
+FOREIGN = f"{DATABASE}_restoring"
+
+
+def _temporary(server: Server) -> set[str]:
+    return server.databases() - OTHERS - {DATABASE, FOREIGN}
+
+
+def _make_foreign(server: Server) -> None:
+    server.sql(f'CREATE DATABASE "{FOREIGN}"', "postgres")
+    server.sql("CREATE TABLE theirs (x int); INSERT INTO theirs VALUES (7)", FOREIGN)
+
+
+def _cut(path: Path, by: int) -> None:
+    path.write_bytes(path.read_bytes()[:-by])
+
+
+@pytest.mark.parametrize("problem", ["", "files.tar.gz", "database.dump"])
+def test_database_with_the_old_temporary_name_is_left_alone(server: Server, problem: str) -> None:
+    copy = _copy(server.backup())
+    _make_foreign(server)
+    if problem:
+        _cut(copy / problem, 20)
+
+    back = server.restore(copy)
+
+    assert (back.returncode == 0) == (not problem), back.stderr
+    assert server.sql("SELECT x FROM theirs", FOREIGN) == "7"
+    assert _temporary(server) == ({n for n in server.databases() if "_before_" in n})
+
+
+def test_temporary_database_of_a_killed_restore_is_removed_by_the_next(server: Server) -> None:
+    copy = _copy(server.backup())
+    _make_foreign(server)
+    server.stub("pg_restore", 'kill -9 "$PPID"')
+    journal = server.copies / "restore.unfinished"
+
+    assert server.restore(copy).returncode == -9
+    (first,) = _temporary(server)
+    assert first in journal.read_text(encoding="utf-8")
+    assert server.restore(copy).returncode == -9
+    (second,) = _temporary(server)  # the first one is gone
+    assert second != first  # a name of its own for every run
+
+    (server.stubs / "pg_restore").unlink()
+    again = server.restore(copy)
+
+    assert again.returncode == 0, again.stderr
+    assert {n for n in _temporary(server) if "_before_" not in n} == set()
+    assert server.sql("SELECT x FROM theirs", FOREIGN) == "7"
+
+
+def test_damaged_copy_drops_nothing_not_even_a_leftover(server: Server) -> None:
+    copy = _copy(server.backup())
+    damaged = Path(shutil.copytree(copy, server.copies / "damaged"))
+    _cut(damaged / "files.tar.gz", 20)
+    server.stub("pg_restore", 'kill -9 "$PPID"')
+    assert server.restore(copy).returncode == -9
+    (server.stubs / "pg_restore").unlink()
+    (leftover,) = _temporary(server)
+
+    assert "files.tar.gz is damaged" in server.restore(damaged).stderr
+
+    assert _temporary(server) == {leftover}
+    # Still written down: the next good run removes it.
+    assert server.restore(copy).returncode == 0
+    assert leftover not in server.databases()
+
+
+def test_temporary_database_that_could_not_be_dropped_is_dropped_later(server: Server) -> None:
+    copy = _copy(server.backup())
+    server.stub("pg_restore", "exit 1")
+    server.stub("dropdb", "echo 'no answer' >&2; exit 1")
+
+    assert "Nothing was changed" in server.restore(copy).stderr
+
+    (leftover,) = _temporary(server)
+    (server.stubs / "pg_restore").unlink()
+    (server.stubs / "dropdb").unlink()
+    again = server.restore(copy)
+    assert again.returncode == 0, again.stderr
+    assert leftover not in server.databases()
+
+
+@pytest.mark.parametrize("rollback", ["by-the-next-run", "by-the-failed-run"])
+def test_cut_off_clean_up_after_a_rollback_is_recovered(server: Server, rollback: str) -> None:
+    copy = _copy(server.backup())
+    server.spoil()
+    swap = '[ "$n" != 4 ] || kill -9 "$PPID"' if rollback == "by-the-next-run" else '[ "$n" != 4 ] || exit 1'
+    server.stub("perl", COUNT + swap + '\nexec "$REAL" "$@"')
+    # The first removal of the unpacked files after the swap began, then the end.
+    server.stub("rm", '''"$REAL" "$@"; code=$?
+[[ "$*" != *.gbrain_restoring* || ! -f "$HOME/calls" ]] || kill -9 "$PPID"
+exit "$code"''')
+    first = server.restore(copy)
+    if rollback == "by-the-next-run":
+        assert first.returncode == -9
+        (server.stubs / "perl").unlink()
+        assert server.restore(copy).returncode == -9
+    else:
+        assert first.returncode == -9
+        (server.stubs / "perl").unlink()
+    (server.stubs / "rm").unlink()
+
+    again = server.restore(copy)
+
+    assert again.returncode == 0, again.stderr
+    _assert_restored(server, again.stdout)
+
+
+def test_cut_off_retry_is_not_taken_for_a_finished_restore(server: Server) -> None:
+    copy = _copy(server.backup())
+    server.spoil()
+    server.stub("perl", COUNT + '[ "$n" != 4 ] || kill -9 "$PPID"\nexec "$REAL" "$@"')
+    assert server.restore(copy).returncode == -9
+    (server.stubs / "perl").unlink()
+    # The second run puts the files back and is cut off while it unpacks.
+    server.stub("tar", '[[ $1 != -x* ]] || { kill -9 "$PPID"; exit 1; }\nexec "$REAL" "$@"')
+    assert server.restore(copy).returncode == -9
+    (server.stubs / "tar").unlink()
+
+    again = server.restore(copy)
+
+    assert again.returncode == 0, again.stderr
+    _assert_restored(server, again.stdout)
+
+
+@pytest.mark.parametrize("new_server", [False, True], ids=["same-server", "new-server"])
+def test_rights_on_the_database_come_back(server: Server, new_server: bool) -> None:
+    role = "my monitor"
+    server.sql(
+        f'DO $$ BEGIN CREATE ROLE "{role}"; EXCEPTION WHEN duplicate_object THEN END $$', "postgres"
+    )
+    server.sql(
+        f'REVOKE CONNECT, TEMPORARY ON DATABASE "{DATABASE}" FROM PUBLIC;'
+        f'GRANT CONNECT ON DATABASE "{DATABASE}" TO "{role}" WITH GRANT OPTION', "postgres"
+    )
+    copy = _copy(server.backup())
+    if new_server:  # no database, and nobody has made the other role yet
+        server.sql(f'DROP DATABASE "{DATABASE}"', "postgres")
+        server.sql(f'DROP ROLE "{role}"', "postgres")
+
+    back = server.restore(copy)
+
+    assert back.returncode == 0, back.stderr
+    public = " , ".join(
+        f"has_database_privilege('public', '{DATABASE}', '{right}')"
+        for right in ("CONNECT", "TEMPORARY")
+    )
+    assert server.sql(f"SELECT {public}", "postgres") == "f|f"
+    if not new_server:
+        kept = f"SELECT has_database_privilege('{role}', '{DATABASE}', 'CONNECT WITH GRANT OPTION')"
+        assert server.sql(kept, "postgres") == "t"
+
+
+def test_rollback_goes_on_when_the_journal_cannot_be_written(server: Server) -> None:
+    """A full disk: the journal is removed, which says the same as writing "undone"."""
+    copy = _copy(server.backup())
+    server.spoil()
+    before = server.state()
+    server.stub("perl", COUNT + '[ "$n" != 4 ] || exit 1\nexec "$REAL" "$@"')
+    server.stub("mv", '[ ! -f "$HOME/calls" ] || exit 1\nexec "$REAL" "$@"')
+
+    back = server.restore(copy)
+
+    assert "Everything was put back" in back.stderr, back.stderr
+    assert server.state() == before
+    assert server.services() == ["stop", "start"]
+    assert not (server.copies / "restore.unfinished").exists()
+    assert _temporary(server) == set()
